@@ -2,7 +2,7 @@
 # bench-gpu.sh — benchmarks GPU reproductibles pour Adreno (freedreno / Turnip)
 #
 # Tests (les outils absents sont ignorés) :
-#   vkpeak      calcul Vulkan (GFLOPS / GIOPS)
+#   vkpeak      calcul Vulkan (GFLOPS / GIOPS), un processus par scénario (VKPEAK_SCENARIOS)
 #   clpeak      calcul + bande passante mémoire + transfert CPU<->GPU + latence (OpenCL / rusticl)
 #   vkmark      scènes Vulkan
 #   glmark2     scènes OpenGL
@@ -66,7 +66,8 @@ Options :
   -S SEC      durée du test soutenu (défaut 300)
   -h          aide
 
-Variables : GPU_BENCH_DIR (dossier des résultats, défaut ~/gpu-bench), BENCHNCNN_DIR (dossier benchmark de ncnn, défaut ~/ncnn/benchmark),
+Variables : VKPEAK_SCENARIOS (défaut fp32-scalar,int32-scalar ; les scénarios vec4 provoquent
+            un "gpu lockup" du noyau sur ce GPU), GPU_BENCH_DIR (dossier des résultats, défaut ~/gpu-bench), BENCHNCNN_DIR (dossier benchmark de ncnn, défaut ~/ncnn/benchmark),
             VKPEAK_DEV (indice du GPU, défaut 0), RUSTICL_ENABLE (défaut freedreno).
 E
 }
@@ -150,6 +151,8 @@ echo "config,tool,metric,run,value" > "$RESULTS"
 
 # Variables lues par run_tool (lancé dans un bash -c)
 export SIZE APP_CMD APP_SEC LLAMA_MODEL BENCHNCNN_DIR SUSTAIN_SEC MEMTEST_SEC VKPEAK_DEV="${VKPEAK_DEV:-0}"
+# Scénarios vkpeak, un processus chacun : un scénario qui plante le GPU n'empoisonne pas les autres
+export VKPEAK_SCENARIOS="${VKPEAK_SCENARIOS:-fp32-scalar,int32-scalar}"
 export RUSTICL_ENABLE="${RUSTICL_ENABLE:-freedreno}"
 
 # ------------------------------------------------------------------ capteurs
@@ -237,7 +240,7 @@ kv parametres "passes=$RUNS pause=$COOLDOWN taille=$SIZE tests=$TESTS variantes=
 # Chaque analyseur lit la sortie brute sur stdin et écrit des lignes "mesure valeur".
 
 parse_vkpeak() {
-    awk '$2=="=" && ($4=="GFLOPS" || $4=="GIOPS") { print $1"_"$4, $3 }'
+    awk '$2=="=" && ($4=="GFLOPS" || $4=="GIOPS") && $3+0>0 { print $1"_"$4, $3 }'
 }
 
 parse_clpeak() {
@@ -393,7 +396,9 @@ have_tool() {   # écrit la raison sur stdout si absent
 
 run_tool() {   # écrit sur stdout ; variables lues dans l'environnement
     case "$1" in
-        vkpeak)  vkpeak "$VKPEAK_DEV" ;;
+        vkpeak)
+            local sc
+            for sc in ${VKPEAK_SCENARIOS//,/ }; do vkpeak "$VKPEAK_DEV" "$sc" 2>&1 | grep -v '^MESA'; done ;;
         clpeak)  clpeak --compute-sp --compute-hp --compute-integer --global-bandwidth \
                         --transfer-bandwidth --kernel-latency ;;
         vkmark)  vkmark -s "$SIZE" -p immediate ;;
@@ -404,7 +409,7 @@ run_tool() {   # écrit sur stdout ; variables lues dans l'environnement
         llama)   llama-bench -m "$LLAMA_MODEL" -ngl 99 -p 512 -n 128 -r 2 ;;
         sustained)
             local end=$((SECONDS + SUSTAIN_SEC))
-            while [ "$SECONDS" -lt "$end" ]; do vkpeak "$VKPEAK_DEV" | grep 'fp32-scalar'; done ;;
+            while [ "$SECONDS" -lt "$end" ]; do vkpeak "$VKPEAK_DEV" fp32-scalar 2>/dev/null | grep 'fp32-scalar'; done ;;
         app)     MANGOHUD_CONFIG="output_folder=$MH_DIR,autostart_log=2,log_duration=$APP_SEC,log_interval=0" \
                  mangohud bash -c "$APP_CMD" ;;
     esac
