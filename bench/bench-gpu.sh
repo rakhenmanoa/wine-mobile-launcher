@@ -76,7 +76,7 @@ Options :
               coupés par le noyau (benchncnn vision_transformer, vkpeak vec4...)
   -h          aide
 
-Variables : VKPEAK_SCENARIOS (défaut fp32-scalar,int32-scalar ; les scénarios vec4 provoquent
+Variables : CLPEAK_DEVICES (défaut opencl:0,vulkan:0), CLPEAK_MAXMS (défaut 150), VKPEAK_SCENARIOS (défaut fp32-scalar,int32-scalar ; les scénarios vec4 provoquent
             un "gpu lockup" du noyau sur ce GPU), GPU_BENCH_DIR (dossier des résultats, défaut ~/gpu-bench), BENCHNCNN_DIR (dossier benchmark de ncnn, défaut ~/ncnn/benchmark ou ~/vkpeak/ncnn/benchmark),
             BAT_DIR (batterie à utiliser, défaut la première de type Battery),
             VKPEAK_DEV (indice du GPU, défaut 0), RUSTICL_ENABLE (défaut freedreno).
@@ -166,6 +166,8 @@ export SIZE APP_CMD APP_SEC LLAMA_MODEL BENCHNCNN_DIR SUSTAIN_SEC MEMTEST_SEC VK
 # Scénarios vkpeak, un processus chacun : un scénario qui plante le GPU n'empoisonne pas les autres
 export VKPEAK_SCENARIOS="${VKPEAK_SCENARIOS:-fp32-scalar,int32-scalar}"
 export RUSTICL_ENABLE="${RUSTICL_ENABLE:-freedreno}"
+# clpeak : appareils (clpeak --list-devices) et durée max d'un calcul GPU (doit rester sous hangcheck_period_ms)
+export CLPEAK_DEVICES="${CLPEAK_DEVICES:-opencl:0,vulkan:0}" CLPEAK_MAXMS="${CLPEAK_MAXMS:-150}"
 
 # ------------------------------------------------------------------ capteurs
 DEVFREQ="$(ls -d /sys/class/devfreq/*gpu* 2>/dev/null | head -n1)"
@@ -285,14 +287,32 @@ parse_vkpeak() {
     awk '$2=="=" && ($4=="GFLOPS" || $4=="GIOPS") && $3+0>0 { print $1"_"$4, $3 }'
 }
 
-parse_clpeak() {
-    awk '
-        /[Ll]atency/ && /:/ { split($0,a,":"); print "latence_lancement_kernel_us", a[2]+0; next }
-        !/:/ && /\(.*\)/ { sec=$0; gsub(/^[ \t]+|[ \t]+$/,"",sec); gsub(/[^A-Za-z0-9]+/,"_",sec); next }
-        /:/ {
-            split($0,a,":"); k=a[1]; gsub(/[ \t]/,"",k)
-            if (sec!="" && k ~ /^(float|half|int|double|short|char|long|uint|enqueue|memcpy)/) print sec"_"k, a[2]+0
-        }'
+parse_clpeak_json() {   # clpeak >= 3 : fichier JSON (-o) ; valeurs en unités brutes converties en G
+    [ -r "$1" ] || return
+    python3 - "$1" <<'PY'
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+def clean(x): return re.sub(r"[^A-Za-z0-9]+", "_", str(x)).strip("_")
+for dev in d.get("devices", []):
+    b = clean(dev.get("backend", "?")).lower()
+    for t in dev.get("tests", []):
+        u = t.get("unit", "")
+        for m in t.get("metrics", []):
+            v = m.get("value")
+            if not isinstance(v, (int, float)):
+                continue
+            name = "%s_%s_%s" % (b, clean(t.get("id", "test")), clean(m.get("id", "m")))
+            if u in ("FLOPS", "OPS", "IOPS"):
+                print("%s_G%s %.6g" % (name, u, v / 1e9))
+            elif u in ("B/s", "bytes/s", "Bps", "byte/s"):
+                print("%s_GBps %.6g" % (name, v / 1e9))
+            elif u == "s":
+                print("%s_us %.6g" % (name, v * 1e6))
+            elif u == "us":
+                print("%s_us %.6g" % (name, v))
+            else:
+                print("%s_%s %.6g" % (name, clean(u) or "val", v))
+PY
 }
 
 parse_fps() {
@@ -389,7 +409,6 @@ parse_samples() {
 parser_for() {
     case "$1" in
         vkpeak) echo parse_vkpeak ;;
-        clpeak) echo parse_clpeak ;;
         vkmark|glmark2) echo parse_fps ;;
         gfxmicro) echo parse_vkbench ;;
         benchncnn) echo parse_benchncnn ;;
@@ -401,6 +420,7 @@ parser_for() {
 get_metrics() {   # outil, sortie brute, échantillons, dossier MangoHud
     case "$1" in
         app) parse_mangohud "$4" ;;
+        clpeak) parse_clpeak_json "$4/clpeak.json" ;;
         sustained) parse_sustained < "$2"; parse_trend "$3" ;;
         *) "$(parser_for "$1")" < "$2" ;;
     esac
@@ -417,7 +437,9 @@ have_tool() {   # écrit la raison sur stdout si absent
     case "$1" in
         vkpeak|sustained)
             command -v vkpeak >/dev/null 2>&1 || { echo "vkpeak absent"; return 1; } ;;
-        clpeak)  command -v clpeak >/dev/null 2>&1 || { echo "clpeak absent"; return 1; } ;;
+        clpeak)
+            command -v clpeak >/dev/null 2>&1 || { echo "clpeak absent"; return 1; }
+            command -v python3 >/dev/null 2>&1 || { echo "python3 absent (lecture du JSON de clpeak)"; return 1; } ;;
         vkmark)  command -v vkmark >/dev/null 2>&1 || { echo "vkmark absent"; return 1; } ;;
         glmark2) [ -n "$GL_BIN" ] || { echo "glmark2 absent"; return 1; } ;;
         gfxmicro)
@@ -443,8 +465,8 @@ run_tool() {   # écrit sur stdout ; variables lues dans l'environnement
         vkpeak)
             local sc
             for sc in ${VKPEAK_SCENARIOS//,/ }; do vkpeak "$VKPEAK_DEV" "$sc" 2>&1 | grep -v '^MESA'; done ;;
-        clpeak)  clpeak --compute-sp --compute-hp --compute-integer --global-bandwidth \
-                        --transfer-bandwidth --kernel-latency ;;
+        clpeak)  clpeak --devices "$CLPEAK_DEVICES" --compute --bandwidth --latency \
+                        --max-time-gpu "$CLPEAK_MAXMS" -o "$MH_DIR/clpeak.json" ;;
         vkmark)  vkmark -s "$SIZE" -p immediate ;;
         glmark2) "$GL_BIN" --off-screen -s "$SIZE" ;;
         gfxmicro) "$VKBENCH_BIN" -d "$VKPEAK_DEV" -s "$SIZE" -t 1 ;;
