@@ -8,7 +8,7 @@
 #   glmark2     scènes OpenGL
 #   gfxmicro    vkbench (bench/vkbench) : fillrate, débit de textures, triangles/s, draw calls/s
 #   benchncnn   réseaux de neurones en Vulkan (ms par modèle)
-#   memtest     bande passante mémoire Vulkan (memtest_vulkan)
+#   memtest     memtest_vulkan (hors défaut : incompatible Turnip, maxStorageBufferRange de 128 Mo)
 #   llama       llama.cpp backend Vulkan (tokens/s) — demande -m modele.gguf
 #   sustained   vkpeak en boucle : chute de performance et de fréquence (bridage thermique)
 #   app         une application mesurée avec MangoHud — demande -x "commande"
@@ -32,7 +32,7 @@ ARGS="$*"
 SCRIPT_VERSION="bench-gpu 3"
 START_EPOCH="$(date +%s)"
 SIZE="1920x1080"
-TESTS="vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,memtest,llama,sustained,app"
+TESTS="vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,llama,sustained,app"
 VARIANTS=0
 TIMEOUT=300
 SUSTAIN_SEC=300
@@ -65,7 +65,7 @@ Options :
   -o DIR      dossier racine des résultats (défaut ~/gpu-bench)
   -s WxH      taille de rendu vkmark/glmark2 (défaut 1920x1080)
   -t LISTE    tests, séparés par des virgules
-              (défaut : vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,memtest,llama,sustained,app)
+              (défaut : vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,llama,sustained,app ; memtest en option)
   -v          ajoute les variantes GMEM et sysmem (tests graphiques seulement)
   -m FICHIER  modèle .gguf pour le test llama
   -x "CMD"    application à mesurer avec MangoHud (test "app"), ex. -x "cemu -g jeu.rpx"

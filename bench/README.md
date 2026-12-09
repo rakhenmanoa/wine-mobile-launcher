@@ -10,7 +10,7 @@ Les outils absents sont ignorés (la raison est affichée).
 | vkmark / glmark2 | vkmark, glmark2 | scènes Vulkan / OpenGL |
 | gfxmicro | `vkbench/` (inclus) | fillrate, débit de textures, triangles/s, draw calls/s |
 | benchncnn | benchncnn | réseaux de neurones en Vulkan (ms par modèle) |
-| memtest | memtest_vulkan | bande passante mémoire Vulkan |
+| memtest | memtest_vulkan | hors défaut : incompatible avec Turnip (zone de 1,75 Go demandée, limite de 128 Mo) ; utiliser clpeak |
 | llama | llama-bench (backend Vulkan) | tokens/s, avec `-m modele.gguf` |
 | sustained | vkpeak en boucle | chute de perf, fréquence et température dans la durée |
 | app | MangoHud | fps moyens, 1 % et 0,1 % bas d'une application, avec `-x "commande"` |
