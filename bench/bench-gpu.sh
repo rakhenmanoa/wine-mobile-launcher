@@ -32,7 +32,8 @@ ARGS="$*"
 SCRIPT_VERSION="bench-gpu 3"
 START_EPOCH="$(date +%s)"
 SIZE="1920x1080"
-TESTS="vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,llama,sustained,app"
+TESTS="vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,llama,sustained"
+[ -n "${APP_CMD:-}" ] && TESTS="$TESTS,app"
 VARIANTS=0
 TIMEOUT=300
 SUSTAIN_SEC=300
@@ -147,7 +148,7 @@ while getopts "n:c:l:o:s:t:vm:x:d:S:H:h" opt; do
         t) TESTS="$OPTARG" ;;
         v) VARIANTS=1 ;;
         m) LLAMA_MODEL="$OPTARG" ;;
-        x) APP_CMD="$OPTARG" ;;
+        x) APP_CMD="$OPTARG"; case ",$TESTS," in *,app,*) ;; *) TESTS="$TESTS,app" ;; esac ;;
         d) APP_SEC="$OPTARG" ;;
         S) SUSTAIN_SEC="$OPTARG" ;;
         H) HANGCHECK_MS="$OPTARG" ;;
@@ -453,7 +454,7 @@ have_tool() {   # écrit la raison sur stdout si absent
             command -v llama-bench >/dev/null 2>&1 || { echo "llama-bench absent"; return 1; }
             [ -f "$LLAMA_MODEL" ] || { echo "pas de modèle (option -m)"; return 1; } ;;
         app)
-            command -v mangohud >/dev/null 2>&1 || { echo "mangohud absent"; return 1; }
+            command -v mangohud >/dev/null 2>&1 || { echo "mangohud absent (optionnel : test app ignoré)"; return 1; }
             [ -n "$APP_CMD" ] || { echo "pas de commande (option -x)"; return 1; } ;;
         *) echo "test inconnu"; return 1 ;;
     esac
