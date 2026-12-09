@@ -532,7 +532,14 @@ for cfg in "${CONFIGS[@]}"; do
                 net="$(awk -v p="$power" -v i="$IDLE_W" 'BEGIN { d=p-i; if (d>=0.3) printf "%.3f", d }')"
             fi
             if [ -n "$net" ]; then metrics="$metrics"$'\n'"puissance_nette_W $net"; fi
-            div="${net:-$power}"
+            div="$power"
+            if [ -n "$IDLE_W" ]; then
+                # repos connu : efficacité seulement sur la puissance nette ; puissance sous le repos = mesure invalide
+                div="$net"
+                if [ -n "$power" ] && awk -v p="$power" -v i="$IDLE_W" 'BEGIN { exit !(p < i) }'; then
+                    metrics="$metrics"$'\n'"puissance_sous_repos 1"
+                fi
+            fi
             if [ -n "$div" ]; then
                 eff="$(printf '%s\n' "$metrics" | awk -v p="$div" \
                     'p>0 && ($1=="score" || $1=="fps_moy" || $1 ~ /(GFLOPS|GIOPS|_s$)/) { print $1"_par_W", $2/p }')"
