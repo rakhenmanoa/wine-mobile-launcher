@@ -2,7 +2,9 @@
 
 // Access to the sensors and the vibration motor of a Linux phone, without any dependency on Cemu.
 //
-//  - Imu: accelerometer and gyroscope through the Industrial I/O subsystem (sysfs, /sys/bus/iio/devices).
+//  - Imu: accelerometer and gyroscope through the Industrial I/O subsystem (sysfs, /sys/bus/iio/devices), or, when
+//    the kernel exposes none (Qualcomm phones whose sensors sit behind the SLPI), through libssc's `ssccli`
+//    (`ssccli --sensor accelerometer|gyroscope`, started as child processes).
 //  - Haptics: the vibration motor, either an input device with force feedback (FF_RUMBLE, FF_CONSTANT or
 //    FF_PERIODIC, e.g. pm8xxx-vib, qcom-hv-haptics) or a "vibrator" LED of the leds class (activate + duration).
 //
@@ -29,6 +31,16 @@ namespace PhoneHw
 		bool valid() const { return fd[0] >= 0 && fd[1] >= 0 && fd[2] >= 0; }
 	};
 
+	// `ssccli --sensor <name>` child process and its latest measurement
+	struct SscChild
+	{
+		int pid = -1;
+		int fd = -1;
+		std::string buffer;
+		double value[3] = {0.0, 0.0, 0.0};
+		bool received = false;
+	};
+
 	class Imu
 	{
 	public:
@@ -44,8 +56,8 @@ namespace PhoneHw
 		bool open(const std::string& root = "/sys/bus/iio/devices");
 		void close();
 
-		bool hasAccelerometer() const { return m_accel.valid(); }
-		bool hasGyroscope() const { return m_gyro.valid(); }
+		bool hasAccelerometer() const { return m_accel.valid() || m_sscAccel.fd >= 0; }
+		bool hasGyroscope() const { return m_gyro.valid() || m_sscGyro.fd >= 0; }
 		bool isOpen() const { return hasAccelerometer() || hasGyroscope(); }
 
 		// m/s^2 and rad/s. A sensor that is missing gives zeros. Returns false when a read failed.
@@ -55,8 +67,15 @@ namespace PhoneHw
 		const std::string& description() const { return m_description; }
 
 	private:
+		bool openSsc();
+		void closeSsc();
+		static void startSsc(SscChild& child, const char* sensor);
+		static void drainSsc(SscChild& child);
+
 		ImuSource m_accel;
 		ImuSource m_gyro;
+		SscChild m_sscAccel;
+		SscChild m_sscGyro;
 		std::string m_description;
 	};
 

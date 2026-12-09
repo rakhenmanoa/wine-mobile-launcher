@@ -9,6 +9,9 @@
 
 #if defined(__linux__)
 #include <dirent.h>
+#include <csignal>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <sys/ioctl.h>
@@ -223,6 +226,8 @@ namespace PhoneHw
 		}
 		if (m_description.empty())
 			m_description = "no accelerometer or gyroscope found in /sys/bus/iio/devices";
+		if (!isOpen() && openSsc())
+			m_description = "accelerometer and gyroscope through ssccli (libssc, SLPI)";
 		return isOpen();
 	}
 
@@ -230,6 +235,7 @@ namespace PhoneHw
 	{
 		closeSource(m_accel);
 		closeSource(m_gyro);
+		closeSsc();
 	}
 
 	bool Imu::read(double acc[3], double gyro[3])
@@ -241,7 +247,130 @@ namespace PhoneHw
 			ok = readSource(m_accel, acc) && ok;
 		if (m_gyro.valid())
 			ok = readSource(m_gyro, gyro) && ok;
+		if (m_sscAccel.fd >= 0)
+		{
+			drainSsc(m_sscAccel);
+			ok = m_sscAccel.received && ok;
+			std::copy(m_sscAccel.value, m_sscAccel.value + 3, acc);
+		}
+		if (m_sscGyro.fd >= 0)
+		{
+			drainSsc(m_sscGyro);
+			ok = m_sscGyro.received && ok;
+			std::copy(m_sscGyro.value, m_sscGyro.value + 3, gyro);
+		}
 		return ok;
+	}
+
+	// ssccli prints "Accelerometer sensor measurement: X=1.5 Y=-0.4 Z=9.7 m/s²" (m/s^2) and
+	// "Gyroscope sensor measurement: X=.. Y=.. Z=.. rad/s", in the frame of the screen (x right, y top, z out of it).
+	bool Imu::openSsc()
+	{
+		bool found = false;
+		if (const char* path = std::getenv("PATH"))
+		{
+			std::string list = path;
+			size_t start = 0;
+			while (start <= list.size() && !found)
+			{
+				size_t end = list.find(':', start);
+				if (end == std::string::npos)
+					end = list.size();
+				found = ::access((list.substr(start, end - start) + "/ssccli").c_str(), X_OK) == 0;
+				start = end + 1;
+			}
+		}
+		if (!found)
+			return false;
+		startSsc(m_sscAccel, "accelerometer");
+		startSsc(m_sscGyro, "gyroscope");
+		return m_sscAccel.fd >= 0 || m_sscGyro.fd >= 0;
+	}
+
+	void Imu::startSsc(SscChild& child, const char* sensor)
+	{
+		int fds[2];
+		if (::pipe2(fds, O_CLOEXEC) < 0)
+			return;
+		const pid_t pid = ::fork();
+		if (pid < 0)
+		{
+			::close(fds[0]);
+			::close(fds[1]);
+			return;
+		}
+		if (pid == 0)
+		{
+			::prctl(PR_SET_PDEATHSIG, SIGTERM); // ssccli stops with its parent
+			::dup2(fds[1], 1);
+			const int devNull = ::open("/dev/null", O_WRONLY);
+			if (devNull >= 0)
+				::dup2(devNull, 2);
+			// stdbuf: ssccli writes to a pipe, which would otherwise be fully buffered
+			::execlp("stdbuf", "stdbuf", "-oL", "ssccli", "--sensor", sensor, (char*)nullptr);
+			::execlp("ssccli", "ssccli", "--sensor", sensor, (char*)nullptr);
+			::_exit(127);
+		}
+		::close(fds[1]);
+		::fcntl(fds[0], F_SETFL, ::fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+		child.pid = pid;
+		child.fd = fds[0];
+		child.buffer.clear();
+		child.received = false;
+	}
+
+	void Imu::drainSsc(SscChild& child)
+	{
+		char buf[1024];
+		for (;;)
+		{
+			const ssize_t n = ::read(child.fd, buf, sizeof(buf));
+			if (n > 0)
+			{
+				child.buffer.append(buf, (size_t)n);
+				continue;
+			}
+			if (n == 0) // ssccli ended (not installed, sensor refused...)
+			{
+				::close(child.fd);
+				child.fd = -1;
+			}
+			break;
+		}
+		size_t eol;
+		while ((eol = child.buffer.find('\n')) != std::string::npos)
+		{
+			const std::string line = child.buffer.substr(0, eol);
+			child.buffer.erase(0, eol + 1);
+			if (const char* p = std::strstr(line.c_str(), "X="))
+			{
+				double x, y, z;
+				if (std::sscanf(p, "X=%lf Y=%lf Z=%lf", &x, &y, &z) == 3)
+				{
+					child.value[0] = x;
+					child.value[1] = y;
+					child.value[2] = z;
+					child.received = true;
+				}
+			}
+		}
+		if (child.buffer.size() > 4096)
+			child.buffer.clear();
+	}
+
+	void Imu::closeSsc()
+	{
+		for (SscChild* child : {&m_sscAccel, &m_sscGyro})
+		{
+			if (child->pid > 0)
+			{
+				::kill(child->pid, SIGTERM);
+				::waitpid(child->pid, nullptr, 0);
+			}
+			if (child->fd >= 0)
+				::close(child->fd);
+			*child = SscChild{};
+		}
 	}
 
 	// ---------------------------------------------------------------- Haptics
@@ -573,6 +702,10 @@ namespace PhoneHw
 		return false;
 	}
 	void Imu::close() {}
+	bool Imu::openSsc() { return false; }
+	void Imu::closeSsc() {}
+	void Imu::startSsc(SscChild&, const char*) {}
+	void Imu::drainSsc(SscChild&) {}
 	bool Imu::read(double acc[3], double gyro[3])
 	{
 		acc[0] = acc[1] = acc[2] = gyro[0] = gyro[1] = gyro[2] = 0.0;
