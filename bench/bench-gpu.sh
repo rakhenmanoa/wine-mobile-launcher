@@ -39,6 +39,11 @@ APP_SEC=60
 MEMTEST_SEC=30
 APP_CMD=""
 LLAMA_MODEL=""
+if [ -z "${BENCHNCNN_DIR:-}" ]; then
+    for d in "$HOME/ncnn/benchmark" "$HOME/vkpeak/ncnn/benchmark"; do
+        [ -d "$d" ] && { BENCHNCNN_DIR="$d"; break; }
+    done
+fi
 BENCHNCNN_DIR="${BENCHNCNN_DIR:-$HOME/ncnn/benchmark}"
 
 usage() {
@@ -67,7 +72,8 @@ Options :
   -h          aide
 
 Variables : VKPEAK_SCENARIOS (défaut fp32-scalar,int32-scalar ; les scénarios vec4 provoquent
-            un "gpu lockup" du noyau sur ce GPU), GPU_BENCH_DIR (dossier des résultats, défaut ~/gpu-bench), BENCHNCNN_DIR (dossier benchmark de ncnn, défaut ~/ncnn/benchmark),
+            un "gpu lockup" du noyau sur ce GPU), GPU_BENCH_DIR (dossier des résultats, défaut ~/gpu-bench), BENCHNCNN_DIR (dossier benchmark de ncnn, défaut ~/ncnn/benchmark ou ~/vkpeak/ncnn/benchmark),
+            BAT_DIR (batterie à utiliser, défaut la première de type Battery),
             VKPEAK_DEV (indice du GPU, défaut 0), RUSTICL_ENABLE (défaut freedreno).
 E
 }
@@ -162,22 +168,25 @@ for z in /sys/class/thermal/thermal_zone*; do
     [ -r "$z/type" ] || continue
     if grep -qi 'gpu' "$z/type"; then GPUTEMP="$z/temp"; break; fi
 done
-BATDIR=""
-for d in /sys/class/power_supply/*; do
-    [ "$(cat "$d/type" 2>/dev/null)" = "Battery" ] && { BATDIR="$d"; break; }
-done
+BATDIR="${BAT_DIR:-}"
+if [ -z "$BATDIR" ]; then
+    for d in /sys/class/power_supply/*; do
+        [ "$(cat "$d/type" 2>/dev/null)" = "Battery" ] && { BATDIR="$d"; break; }
+    done
+fi
 
 read_freq() { [ -n "$DEVFREQ" ] && cat "$DEVFREQ/cur_freq" 2>/dev/null || echo 0; }
 read_temp() { [ -n "$GPUTEMP" ] && cat "$GPUTEMP" 2>/dev/null || echo 0; }
-read_power() {   # microwatts (valeur absolue)
+read_power() {   # microwatts : courant x tension ; power_now seulement en repli
     [ -n "$BATDIR" ] || { echo 0; return; }
-    local p c v
-    if [ -r "$BATDIR/power_now" ]; then
-        p="$(cat "$BATDIR/power_now" 2>/dev/null || echo 0)"; echo "${p#-}"; return
-    fi
+    local c v p
     c="$(cat "$BATDIR/current_now" 2>/dev/null || echo 0)"; c="${c#-}"
     v="$(cat "$BATDIR/voltage_now" 2>/dev/null || echo 0)"
-    echo $(( c * v / 1000000 ))
+    if [ "${c:-0}" -gt 0 ] && [ "${v:-0}" -gt 0 ]; then
+        echo $(( c * v / 1000000 ))
+    else
+        p="$(cat "$BATDIR/power_now" 2>/dev/null || echo 0)"; echo "${p#-}"
+    fi
 }
 
 SAMPLER_PID=""
@@ -222,6 +231,13 @@ kv pilote_info "$(printf '%s\n' "$VKSUM" | awk -F'= ' '/driverInfo/ { print $2; 
 if command -v pacman >/dev/null 2>&1; then
     kv paquets "$(pacman -Q 2>/dev/null | grep -E '^(linux[a-z0-9-]*|mesa[a-z0-9-]*|vulkan-[a-z0-9-]+|libdrm|llvm-libs|kwin|qt6-base|ncnn|clpeak|mangohud|llama[a-z.-]*) ' | tr '\n' ';')"
 fi
+IDLE_W=""
+if [ -n "$BATDIR" ]; then
+    idle_sum=0
+    for _ in 1 2 3 4 5 6; do idle_sum=$(( idle_sum + $(read_power) )); sleep 0.5; done
+    IDLE_W="$(awk -v s="$idle_sum" 'BEGIN { if (s>0) printf "%.3f", s/6/1e6 }')"
+fi
+kv puissance_repos_W "${IDLE_W:-inconnue}"
 kv gpu_devfreq "${DEVFREQ:-introuvable}"
 for f in governor min_freq max_freq cur_freq available_frequencies; do
     [ -n "$DEVFREQ" ] && kv "gpu_$f" "$(cat "$DEVFREQ/$f" 2>/dev/null)"
@@ -483,8 +499,14 @@ for cfg in "${CONFIGS[@]}"; do
             metrics="$(get_metrics "$t" "$raw" "$samples" "$MH_DIR"; parse_samples "$samples")"
             power="$(printf '%s\n' "$metrics" | awk '$1=="puissance_moy_W" { print $2 }')"
             eff=""
-            if [ -n "$power" ]; then
-                eff="$(printf '%s\n' "$metrics" | awk -v p="$power" \
+            net=""
+            if [ -n "$power" ] && [ -n "$IDLE_W" ]; then
+                net="$(awk -v p="$power" -v i="$IDLE_W" 'BEGIN { d=p-i; if (d>=0.3) printf "%.3f", d }')"
+            fi
+            if [ -n "$net" ]; then metrics="$metrics"$'\n'"puissance_nette_W $net"; fi
+            div="${net:-$power}"
+            if [ -n "$div" ]; then
+                eff="$(printf '%s\n' "$metrics" | awk -v p="$div" \
                     'p>0 && ($1=="score" || $1=="fps_moy" || $1 ~ /(GFLOPS|GIOPS|_s$)/) { print $1"_par_W", $2/p }')"
             fi
             printf '%s\n%s\n' "$metrics" "$eff" | while read -r metric value; do

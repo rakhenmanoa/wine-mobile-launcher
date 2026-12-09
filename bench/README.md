@@ -18,6 +18,12 @@ Les outils absents sont ignorés (la raison est affichée).
 À chaque passe : fréquence GPU, température et puissance (batterie, **débrancher le chargeur**),
 puis efficacité (score, fps, GFLOPS ou débit par watt). Médiane sur N passes.
 
+La puissance est celle de toute la batterie (courant × tension, `power_now` est ignoré car fixe
+sur certains appareils). Une mesure au repos de 3 s est faite avant les tests
+(`puissance_repos_W` dans `meta.txt`) ; quand la charge dépasse le repos de plus de 0,3 W, les
+valeurs `_par_W` sont calculées sur la puissance nette (`puissance_nette_W`). Garder l'écran dans le
+même état d'une série à l'autre, chargeur débranché.
+
 ## vkbench (gfxmicro)
 
 Outil en C, Vulkan 1.3 hors écran (pas de fenêtre), durées mesurées avec les timestamps GPU.
