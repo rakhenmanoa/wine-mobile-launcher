@@ -287,8 +287,10 @@ parse_vkbench() {
     awk '!/^#/ && NF==2 && $2+0==$2 { print $1, $2 }'
 }
 
-parse_benchncnn() {
-    awk '{ for (i=1;i<=NF;i++) if ($i=="avg" && $(i+1)=="=") { print $1"_avg_ms", $(i+2); break } }'
+parse_benchncnn() {   # s'arrête à la première erreur Vulkan : après un "device lost", les valeurs sont fausses
+    awk '/failed/ { bad=1; err++; next }
+         !bad { for (i=1;i<=NF;i++) if ($i=="avg" && $(i+1)=="=") { print $1"_avg_ms", $(i+2); break } }
+         END { if (err>0) print "erreurs_vulkan", err }'
 }
 
 parse_memtest() {
