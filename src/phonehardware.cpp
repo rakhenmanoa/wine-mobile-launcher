@@ -10,7 +10,7 @@
 #if defined(__linux__)
 #include <dirent.h>
 #include <csignal>
-#include <sys/prctl.h>
+#include <chrono>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -247,15 +247,19 @@ namespace PhoneHw
 			ok = readSource(m_accel, acc) && ok;
 		if (m_gyro.valid())
 			ok = readSource(m_gyro, gyro) && ok;
-		if (m_sscAccel.fd >= 0)
+		if (m_sscAccel.sensor)
 		{
-			drainSsc(m_sscAccel);
+			if (m_sscAccel.fd >= 0)
+				drainSsc(m_sscAccel);
+			restartSscIfNeeded(m_sscAccel);
 			ok = m_sscAccel.received && ok;
 			std::copy(m_sscAccel.value, m_sscAccel.value + 3, acc);
 		}
-		if (m_sscGyro.fd >= 0)
+		if (m_sscGyro.sensor)
 		{
-			drainSsc(m_sscGyro);
+			if (m_sscGyro.fd >= 0)
+				drainSsc(m_sscGyro);
+			restartSscIfNeeded(m_sscGyro);
 			ok = m_sscGyro.received && ok;
 			std::copy(m_sscGyro.value, m_sscGyro.value + 3, gyro);
 		}
@@ -301,7 +305,14 @@ namespace PhoneHw
 		}
 		if (pid == 0)
 		{
-			::prctl(PR_SET_PDEATHSIG, SIGTERM); // ssccli stops with its parent
+			// Clean signal state (the emulator may block or ignore some). No PR_SET_PDEATHSIG: it fires when the
+			// forking *thread* ends, not the process. If we go away, ssccli ends on SIGPIPE at its next write.
+			sigset_t all;
+			sigemptyset(&all);
+			::sigprocmask(SIG_SETMASK, &all, nullptr);
+			::signal(SIGPIPE, SIG_DFL);
+			::signal(SIGTERM, SIG_DFL);
+			::signal(SIGCHLD, SIG_DFL);
 			::dup2(fds[1], 1);
 			const int devNull = ::open("/dev/null", O_WRONLY);
 			if (devNull >= 0)
@@ -317,6 +328,9 @@ namespace PhoneHw
 		child.fd = fds[0];
 		child.buffer.clear();
 		child.received = false;
+		child.sensor = sensor;
+		child.startedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
 	}
 
 	void Imu::drainSsc(SscChild& child)
@@ -331,10 +345,7 @@ namespace PhoneHw
 				continue;
 			}
 			if (n == 0) // ssccli ended (not installed, sensor refused...)
-			{
-				::close(child.fd);
-				child.fd = -1;
-			}
+				reapSsc(child);
 			break;
 		}
 		size_t eol;
@@ -356,6 +367,38 @@ namespace PhoneHw
 		}
 		if (child.buffer.size() > 4096)
 			child.buffer.clear();
+	}
+
+	void Imu::reapSsc(SscChild& child)
+	{
+		int status = 0;
+		if (child.pid > 0)
+		{
+			::kill(child.pid, SIGTERM);
+			::waitpid(child.pid, &status, 0);
+		}
+		std::fprintf(stderr, "Phone input: ssccli --sensor %s ended (%s %d)\n", child.sensor ? child.sensor : "?",
+		             WIFSIGNALED(status) ? "signal" : "exit status",
+		             WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+		if (child.fd >= 0)
+			::close(child.fd);
+		child.pid = -1;
+		child.fd = -1;
+	}
+
+	// a child that ended by itself is started again (at most a few times, and not faster than once a second)
+	void Imu::restartSscIfNeeded(SscChild& child)
+	{
+		if (child.fd >= 0 || !child.sensor || child.restarts >= 5)
+			return;
+		const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		if (now - child.startedMs < 1000)
+			return;
+		const int restarts = child.restarts + 1;
+		const char* sensor = child.sensor;
+		startSsc(child, sensor);
+		child.restarts = restarts;
 	}
 
 	void Imu::closeSsc()

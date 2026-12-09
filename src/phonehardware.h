@@ -39,6 +39,9 @@ namespace PhoneHw
 		std::string buffer;
 		double value[3] = {0.0, 0.0, 0.0};
 		bool received = false;
+		const char* sensor = nullptr; // "accelerometer" / "gyroscope"
+		int restarts = 0;
+		long long startedMs = 0;
 	};
 
 	class Imu
@@ -71,6 +74,8 @@ namespace PhoneHw
 		void closeSsc();
 		static void startSsc(SscChild& child, const char* sensor);
 		static void drainSsc(SscChild& child);
+		static void reapSsc(SscChild& child); // ssccli ended by itself: collect it and say why
+		static void restartSscIfNeeded(SscChild& child);
 
 		ImuSource m_accel;
 		ImuSource m_gyro;
