@@ -16,6 +16,7 @@
 # Pendant chaque passe : fréquence GPU, température, puissance (batterie, débranche le
 # chargeur), puis efficacité (score ou GFLOPS par watt). Médiane sur N passes.
 #
+# Option -H MS : relève le délai de détection de blocage GPU pendant la série (restauré ensuite).
 # Chaque série enregistre ses métadonnées (noyau, pilote, Mesa, fréquences, profil d'énergie,
 # variables d'environnement, date, commande...) dans meta.txt, et ses résultats dans
 # l'historique global ~/gpu-bench/history.csv pour comparer plus tard.
@@ -45,6 +46,7 @@ if [ -z "${BENCHNCNN_DIR:-}" ]; then
     done
 fi
 BENCHNCNN_DIR="${BENCHNCNN_DIR:-$HOME/ncnn/benchmark}"
+HANGCHECK_MS=""
 
 usage() {
 cat <<'E'
@@ -69,6 +71,9 @@ Options :
   -x "CMD"    application à mesurer avec MangoHud (test "app"), ex. -x "cemu -g jeu.rpx"
   -d SEC      durée de mesure de l'application (défaut 60)
   -S SEC      durée du test soutenu (défaut 300)
+  -H MS       règle le délai de détection de blocage du GPU (debugfs hangcheck_period_ms, sudo)
+              pendant la série, puis le restaure ; sinon les calculs de plus de ~250 ms sont
+              coupés par le noyau (benchncnn vision_transformer, vkpeak vec4...)
   -h          aide
 
 Variables : VKPEAK_SCENARIOS (défaut fp32-scalar,int32-scalar ; les scénarios vec4 provoquent
@@ -132,7 +137,7 @@ case "${1:-}" in
     history) history "${2:-}" ;;
 esac
 
-while getopts "n:c:l:o:s:t:vm:x:d:S:h" opt; do
+while getopts "n:c:l:o:s:t:vm:x:d:S:H:h" opt; do
     case "$opt" in
         n) RUNS="$OPTARG" ;;
         c) COOLDOWN="$OPTARG" ;;
@@ -145,6 +150,7 @@ while getopts "n:c:l:o:s:t:vm:x:d:S:h" opt; do
         x) APP_CMD="$OPTARG" ;;
         d) APP_SEC="$OPTARG" ;;
         S) SUSTAIN_SEC="$OPTARG" ;;
+        H) HANGCHECK_MS="$OPTARG" ;;
         h) usage; exit 0 ;;
         *) usage; exit 1 ;;
     esac
@@ -206,7 +212,26 @@ stop_sampler() {
     wait "$SAMPLER_PID" 2>/dev/null
     SAMPLER_PID=""
 }
-trap 'stop_sampler; exit 130' INT TERM
+# Délai de détection de blocage du GPU (debugfs, root) : lecture, réglage temporaire, restauration
+HC_GLOB="${HC_GLOB:-/sys/kernel/debug/dri/*/hangcheck_period_ms}"
+HC_FILE=""; HC_OLD=""
+if [ -n "$HANGCHECK_MS" ]; then
+    HC_FILE="$(sudo sh -c "ls $HC_GLOB 2>/dev/null | head -n1")"
+    if [ -n "$HC_FILE" ]; then
+        HC_OLD="$(sudo cat "$HC_FILE" 2>/dev/null)"
+        echo "$HANGCHECK_MS" | sudo tee "$HC_FILE" >/dev/null
+        echo "hangcheck_period_ms : $HC_OLD -> $HANGCHECK_MS (restauré à la fin)"
+    else
+        echo "Attention : hangcheck_period_ms introuvable (debugfs monté ? sudo ?), option -H ignorée."
+    fi
+else
+    HC_OLD="$(sudo -n sh -c "cat $HC_GLOB 2>/dev/null | head -n1" 2>/dev/null)"
+fi
+restore_hc() {
+    [ -n "$HANGCHECK_MS" ] && [ -n "$HC_FILE" ] && [ -n "$HC_OLD" ] && echo "$HC_OLD" | sudo tee "$HC_FILE" >/dev/null
+}
+trap 'exit 130' INT TERM
+trap 'stop_sampler; restore_hc' EXIT
 
 # --------------------------------------------------------------- métadonnées
 META="$OUT/meta.txt"
@@ -237,6 +262,7 @@ if [ -n "$BATDIR" ]; then
     for _ in 1 2 3 4 5 6; do idle_sum=$(( idle_sum + $(read_power) )); sleep 0.5; done
     IDLE_W="$(awk -v s="$idle_sum" 'BEGIN { if (s>0) printf "%.3f", s/6/1e6 }')"
 fi
+kv hangcheck_ms "${HANGCHECK_MS:-${HC_OLD:-inconnu}} (valeur d'origine : ${HC_OLD:-inconnue})"
 kv puissance_repos_W "${IDLE_W:-inconnue}"
 kv gpu_devfreq "${DEVFREQ:-introuvable}"
 for f in governor min_freq max_freq cur_freq available_frequencies; do
