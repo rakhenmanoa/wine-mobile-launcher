@@ -318,8 +318,9 @@ namespace PhoneHw
 			if (devNull >= 0)
 				::dup2(devNull, 2);
 			// stdbuf: ssccli writes to a pipe, which would otherwise be fully buffered
-			::execlp("stdbuf", "stdbuf", "-oL", "ssccli", "--sensor", sensor, (char*)nullptr);
-			::execlp("ssccli", "ssccli", "--sensor", sensor, (char*)nullptr);
+			// ssccli stops by itself after --timeout seconds (10 by default): ask for a day, a restart covers the rest
+			::execlp("stdbuf", "stdbuf", "-oL", "ssccli", "--timeout", "86400", "--sensor", sensor, (char*)nullptr);
+			::execlp("ssccli", "ssccli", "--timeout", "86400", "--sensor", sensor, (char*)nullptr);
 			::_exit(127);
 		}
 		::close(fds[1]);
@@ -389,13 +390,16 @@ namespace PhoneHw
 	// a child that ended by itself is started again (at most a few times, and not faster than once a second)
 	void Imu::restartSscIfNeeded(SscChild& child)
 	{
-		if (child.fd >= 0 || !child.sensor || child.restarts >= 5)
+		if (child.fd >= 0 || !child.sensor)
 			return;
 		const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
 			std::chrono::steady_clock::now().time_since_epoch()).count();
+		// lived a while: it was a normal end (timeout), start again. Died at once: give up after 5 tries
+		if (now - child.startedMs < 5000 && child.restarts >= 5)
+			return;
 		if (now - child.startedMs < 1000)
 			return;
-		const int restarts = child.restarts + 1;
+		const int restarts = (now - child.startedMs >= 5000) ? 0 : child.restarts + 1;
 		const char* sensor = child.sensor;
 		startSsc(child, sensor);
 		child.restarts = restarts;
