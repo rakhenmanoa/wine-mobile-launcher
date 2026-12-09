@@ -22,7 +22,8 @@ qt_standard_project_setup(REQUIRES 6.8)
 # des fenêtres plein écran. Sans lui, l'overlay est une simple fenêtre.
 find_package(LayerShellQt QUIET)
 
-qt_add_executable(wine-mobile-launcher src/main.cpp src/virtualgamepad.h src/virtualgamepad.cpp)
+qt_add_executable(wine-mobile-launcher src/main.cpp src/virtualgamepad.h src/virtualgamepad.cpp
+    src/phonehardware.h src/phonehardware.cpp src/phonefeatures.h src/phonefeatures.cpp)
 
 qt_add_qml_module(wine-mobile-launcher
     URI org.rakhenmanoa.wineLauncher
@@ -90,6 +91,9 @@ install(FILES assets/icon.svg
 )
 
 # Accès à /dev/uinput pour la manette à l'écran (manette virtuelle)
+install(FILES packaging/70-wml-haptics.rules
+    DESTINATION ${CMAKE_INSTALL_PREFIX}/lib/udev/rules.d
+)
 install(FILES packaging/70-wml-uinput.rules
     DESTINATION ${CMAKE_INSTALL_PREFIX}/lib/udev/rules.d
 )

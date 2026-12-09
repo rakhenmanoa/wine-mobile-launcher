@@ -11,6 +11,7 @@
 #include <QRegion>
 #include <QWindow>
 
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 
@@ -66,7 +67,8 @@ bool VirtualGamepad::open(QString *error)
 #ifdef Q_OS_LINUX
     if (m_fd >= 0)
         return true;
-    const int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    // lecture et écriture : les requêtes de retour de force (vibrations) se lisent sur le même descripteur
+    const int fd = ::open("/dev/uinput", O_RDWR | O_NONBLOCK);
     if (fd < 0) {
         if (error)
             *error = QStringLiteral("Manette à l'écran : /dev/uinput inaccessible (%1). "
@@ -93,8 +95,14 @@ bool VirtualGamepad::open(QString *error)
     setupAxis(fd, ABS_HAT0X, -1, 1, 0, 0);
     setupAxis(fd, ABS_HAT0Y, -1, 1, 0, 0);
 
+    // Vibrations : comme la vraie manette Xbox 360 (FF_RUMBLE). Les requêtes arrivent sur fd(), voir PhoneFeatures.
+    ioctl(fd, UI_SET_EVBIT, EV_FF);
+    ioctl(fd, UI_SET_FFBIT, FF_RUMBLE);
+    ioctl(fd, UI_SET_FFBIT, FF_GAIN);
+
     uinput_setup setup;
     std::memset(&setup, 0, sizeof(setup));
+    setup.ff_effects_max = 16;
     setup.id.bustype = BUS_USB;
     setup.id.vendor = 0x045e;  // Microsoft
     setup.id.product = 0x028e; // Xbox 360 Controller
@@ -125,6 +133,9 @@ void VirtualGamepad::close()
     ioctl(m_fd, UI_DEV_DESTROY);
     ::close(m_fd);
     m_fd = -1;
+    m_touchAxis.clear();
+    m_motionAxis.clear();
+    m_lastRaw.clear();
     Q_EMIT openedChanged();
 #endif
 }
@@ -175,7 +186,24 @@ void VirtualGamepad::goHome()
 
 void VirtualGamepad::axis(int code, double value)
 {
+    m_touchAxis.insert(code, value);
+    pushAxis(code);
+}
+
+void VirtualGamepad::setMotionAxis(int code, double value)
+{
+    m_motionAxis.insert(code, value);
+    pushAxis(code);
+}
+
+void VirtualGamepad::pushAxis(int code)
+{
 #ifdef Q_OS_LINUX
+    const double touch = m_touchAxis.value(code, 0.0);
+    const double motion = m_motionAxis.value(code, 0.0);
+    // un stick touché passe devant le mouvement
+    const double value = (std::fabs(touch) > 0.05 || motion == 0.0) ? touch : motion;
+
     int raw = 0;
     switch (code) {
     case ABS_Z:
@@ -190,10 +218,14 @@ void VirtualGamepad::axis(int code, double value)
         raw = int(std::lround(qBound(-1.0, value, 1.0) * 32767.0));
         break;
     }
+    // le mouvement arrive à 100 Hz : on n'envoie que les changements
+    const auto last = m_lastRaw.constFind(code);
+    if (last != m_lastRaw.constEnd() && last.value() == raw)
+        return;
+    m_lastRaw.insert(code, raw);
     emitEvent(EV_ABS, code, raw);
 #else
     Q_UNUSED(code)
-    Q_UNUSED(value)
 #endif
 }
 

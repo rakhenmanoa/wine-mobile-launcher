@@ -90,6 +90,8 @@ src/main.cpp               point d'entrée Qt (et mode --gamepad-overlay)
 src/gamemodel.{h,cpp}      modèle de bibliothèque (QAbstractListModel)
 src/gamemanager.{h,cpp}    logique : JSON, QProcess/wine/proton, wineserver, préfixes, environnement des jeux
 src/virtualgamepad.{h,cpp} manette uinput, overlay layer-shell, disposition (JSON)
+src/phonefeatures.{h,cpp}  vibrations (retour de force → vibreur) et mouvement (gyroscope / inclinaison → sticks)
+src/phonehardware.{h,cpp}  capteurs IIO et vibreur du téléphone, sans dépendance à Qt
 qml/                       UI Kirigami (bibliothèque, fiche jeu, édition, paramètres, GamepadOverlay)
 winewayland/               patch du pilote Wayland de Wine (rotation, tactile, plafond de résolution)
 win32u/                    patchs win32u (proportions, FSR forcé)
@@ -139,6 +141,17 @@ Option par jeu (« Manette à l'écran » dans les réglages du jeu) : une manet
 Le bouton ⌂ ramène à l'accueil de Plasma (le jeu continue) ; A et B suivent la disposition Nintendo (A à droite, B en bas).
 
 **Disposition personnalisable** : le bouton « Modifier la disposition des boutons… » (onglet Affichage et graphisme) ouvre l'éditeur par-dessus le lanceur ; la case « Éditer la disposition au prochain lancement » l'ouvre dans le jeu. On glisse chaque contrôle (croix, sticks, A, B, X, Y, ZL, L, ZR, R, −, ⌂, +), on le sélectionne puis **− / +** change sa taille (0,5× à 2×), **Réinitialiser** revient à la disposition par défaut. Elle est commune à tous les jeux et enregistrée dans `~/.config/wine-mobile-launcher/gamepad-layout.json`.
+
+### Vibrations et mouvement du téléphone
+
+Deux options par jeu, sous « Manette à l'écran » (elles vivent dans le processus overlay, qui possède la manette virtuelle) :
+
+- **Vibrations du jeu sur le téléphone** : la manette virtuelle annonce `FF_RUMBLE` comme une vraie manette Xbox 360. Quand le jeu (XInput, via winebus) lance un effet, le moteur de vibration du téléphone vibre avec la force demandée. Le vibreur est cherché dans l'ordre : un périphérique evdev à retour de force qui n'est pas une manette (`FF_RUMBLE`, sinon `FF_CONSTANT`, sinon `FF_PERIODIC`), puis une LED `vibrator` (`duration` + `activate`), puis une LED à `brightness`. `PHONE_HAPTICS_DEVICE=/dev/input/eventN` (ou `/sys/class/leds/<nom>`) impose un périphérique. Règle udev `70-wml-haptics.rules` pour l'accès.
+- **Mouvement du téléphone** : *Gyroscope → stick droit* (la vitesse de rotation du téléphone pilote le stick, pour viser) ou *Inclinaison → stick gauche* (pencher à gauche / droite, comme un volant). Accéléromètre et gyroscope sont lus dans `/sys/bus/iio/devices` (avec `mount_matrix`) à 100 Hz. Le sens suit la rotation du jeu ; un stick tactile touché passe devant le mouvement. Sensibilité réglable.
+
+Ce que le lanceur a trouvé (capteurs, vibreur, ou périphériques refusés) est écrit dans le journal au lancement du jeu.
+
+Les requêtes de retour de force sont toujours traitées par l'overlay, même sans vibreur : sinon le jeu resterait bloqué dans l'appel qui envoie l'effet.
 
 Prérequis : accès à `/dev/uinput` (règle udev `70-wml-uinput.rules` fournie ; recharger udev ou se reconnecter) et le module `uinput`.
 

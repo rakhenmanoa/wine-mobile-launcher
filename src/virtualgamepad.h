@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QHash>
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
@@ -23,6 +24,8 @@ public:
     ~VirtualGamepad() override;
 
     bool isOpen() const { return m_fd >= 0; }
+    // Descripteur de la manette uinput : les requêtes de retour de force (vibrations) arrivent par lui.
+    int fd() const { return m_fd; }
     static bool layerShellAvailable();
     bool layerShell() const { return layerShellAvailable(); }
 
@@ -34,6 +37,9 @@ public:
     Q_INVOKABLE void button(int code, bool pressed);
     // valeur normalisée : sticks et hat -1..1, gâchettes 0..1
     Q_INVOKABLE void axis(int code, double value);
+    // Même chose pour un stick piloté par le gyroscope ou l'inclinaison du téléphone : un stick tactile
+    // touché passe devant (pas de mélange), sinon c'est la valeur du mouvement qui part.
+    void setMotionAxis(int code, double value);
     // Bouton Home : retour à l'accueil de Plasma (Afficher le bureau), le jeu continue.
     Q_INVOKABLE void goHome();
     // Disposition personnalisée des boutons (fichier JSON partagé avec le lanceur) :
@@ -55,6 +61,10 @@ signals:
 
 private:
     void emitEvent(int type, int code, int value);
+    void pushAxis(int code);
 
     int m_fd = -1;
+    QHash<int, double> m_touchAxis;
+    QHash<int, double> m_motionAxis;
+    QHash<int, int> m_lastRaw;
 };

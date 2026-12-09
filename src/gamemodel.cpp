@@ -32,6 +32,9 @@ QVariant GameModel::data(const QModelIndex &index, int role) const
     case TouchMouseRole:  return g.touchMouse;
     case FsrRole:         return g.fsr;
     case MaxHeightRole:   return g.maxHeight;
+    case VibrationRole:   return g.vibration;
+    case MotionModeRole:  return g.motionMode;
+    case MotionSensitivityRole: return g.motionSensitivity;
     case LastPlayedRole:  return g.lastPlayed;
     case RunningRole:     return m_runningIds.contains(g.id);
     }
@@ -57,6 +60,9 @@ QHash<int, QByteArray> GameModel::roleNames() const
         {TouchMouseRole, "touchMouse"},
         {FsrRole,        "fsr"},
         {MaxHeightRole,  "maxHeight"},
+        {VibrationRole,  "vibration"},
+        {MotionModeRole, "motionMode"},
+        {MotionSensitivityRole, "motionSensitivity"},
         {LastPlayedRole, "lastPlayed"},
         {RunningRole,    "running"}
     };
@@ -85,6 +91,9 @@ QVariantMap GameModel::get(int row) const
         {"touchMouse", g.touchMouse},
         {"fsr", g.fsr},
         {"maxHeight", g.maxHeight},
+        {"vibration", g.vibration},
+        {"motionMode", g.motionMode},
+        {"motionSensitivity", g.motionSensitivity},
         {"lastPlayed", g.lastPlayed},
         {"running",    m_runningIds.contains(g.id)}
     };

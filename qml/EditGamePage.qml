@@ -34,6 +34,9 @@ Kirigami.ScrollablePage {
             touchMouseCheck.checked = g.touchMouse
             fsrCheck.checked = g.fsr
             maxHeightBox.currentIndex = Math.max(0, maxHeightBox.values.indexOf(g.maxHeight))
+            vibrationCheck.checked = g.vibration
+            motionModeBox.currentIndex = g.motionMode
+            motionSensitivitySlider.value = g.motionSensitivity
         }
         loaded = true
     }
@@ -75,14 +78,18 @@ Kirigami.ScrollablePage {
                                    protonField.text, iconField.text, mangohudCheck.checked,
                                    fullscreenCheck.checked, gamepadCheck.checked, zinkCheck.checked,
                                    waylandCheck.checked, touchMouseCheck.checked, fsrCheck.checked,
-                                   maxHeightBox.values[maxHeightBox.currentIndex])
+                                   maxHeightBox.values[maxHeightBox.currentIndex],
+                                   vibrationCheck.checked, motionModeBox.currentIndex,
+                                   motionSensitivitySlider.value)
         } else {
             GameManager.addGame(nameField.text, exeField.text, argsField.text,
                                 prefixField.text, wineField.text, protonField.text,
                                 iconField.text, mangohudCheck.checked,
                                 fullscreenCheck.checked, gamepadCheck.checked, zinkCheck.checked,
                                    waylandCheck.checked, touchMouseCheck.checked, fsrCheck.checked,
-                                   maxHeightBox.values[maxHeightBox.currentIndex])
+                                   maxHeightBox.values[maxHeightBox.currentIndex],
+                                   vibrationCheck.checked, motionModeBox.currentIndex,
+                                   motionSensitivitySlider.value)
         }
         if (closePage)
             applicationWindow().pageStack.layers.clear()
@@ -388,6 +395,58 @@ Kirigami.ScrollablePage {
                 wrapMode: Text.WordWrap
                 opacity: 0.8
                 text: "Disponible avec le plein écran. Superpose une manette tactile (sticks, croix, ABXY, L/R/ZL/ZR, −/+) au jeu, vue par Wine comme une manette Xbox 360 (uinput) ; le bouton ⌂ ramène à l'accueil de Plasma. Nécessite l'accès à /dev/uinput (règle udev du paquet, puis redémarrage) ; layer-shell-qt est recommandé."
+            }
+
+            QQC2.CheckBox {
+                id: vibrationCheck
+                enabled: fullscreenCheck.checked && gamepadCheck.checked
+                Layout.fillWidth: true
+                text: "Vibrations du jeu sur le téléphone"
+                onToggled: root.scheduleSave()
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                opacity: 0.8
+                text: "Quand le jeu fait vibrer la manette (XInput), le moteur de vibration du téléphone vibre. Le vibreur est cherché parmi les périphériques à retour de force (/dev/input/event*, hors manettes) puis les LED « vibrator » ; PHONE_HAPTICS_DEVICE=/dev/input/eventN force un périphérique. Ce qui est trouvé s'affiche dans le journal au lancement."
+            }
+
+            QQC2.Label {
+                text: "Mouvement du téléphone"
+                Layout.fillWidth: true
+            }
+
+            QQC2.ComboBox {
+                id: motionModeBox
+                enabled: fullscreenCheck.checked && gamepadCheck.checked
+                Layout.fillWidth: true
+                model: ["Désactivé", "Gyroscope → stick droit (visée)", "Inclinaison → stick gauche (volant)"]
+                onActivated: root.scheduleSave()
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                visible: motionModeBox.currentIndex > 0
+                QQC2.Label { text: "Sensibilité" }
+                QQC2.Slider {
+                    id: motionSensitivitySlider
+                    Layout.fillWidth: true
+                    enabled: fullscreenCheck.checked && gamepadCheck.checked
+                    from: 0.25
+                    to: 4.0
+                    stepSize: 0.25
+                    value: 1.0
+                    onMoved: root.scheduleSave()
+                }
+                QQC2.Label { text: motionSensitivitySlider.value.toFixed(2) }
+            }
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                opacity: 0.8
+                text: "Lit l'accéléromètre et le gyroscope du téléphone (IIO, /sys/bus/iio/devices) et les envoie comme un stick de la manette virtuelle, qui passe après le stick tactile quand on le touche. Le sens suit la rotation du jeu. Gyroscope : la vitesse de rotation du téléphone pilote le stick droit. Inclinaison : pencher le téléphone à gauche / droite (volant) pilote l'axe X du stick gauche."
             }
         }
 

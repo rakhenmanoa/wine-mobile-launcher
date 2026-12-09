@@ -1,0 +1,7 @@
+# Wine Mobile Launcher : accès au vibreur du téléphone (périphérique evdev à retour de force) pour l'utilisateur connecté.
+# Les capteurs IIO (accéléromètre, gyroscope) sont lisibles par tous dans /sys/bus/iio/devices.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*aptic*", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*ibrat*", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*_vib*", TAG+="uaccess"
+# Vibreur exposé comme LED (activate / duration) : écriture pour le groupe input
+SUBSYSTEM=="leds", KERNEL=="*vibrator*", RUN+="/bin/sh -c 'chgrp input /sys%p/activate /sys%p/duration /sys%p/brightness; chmod g+w /sys%p/activate /sys%p/duration /sys%p/brightness'"

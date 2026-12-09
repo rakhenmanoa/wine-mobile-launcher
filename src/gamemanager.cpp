@@ -208,6 +208,9 @@ void GameManager::loadLibrary()
         game.touchMouse = obj.value(QLatin1String("touchMouse")).toBool();
         game.fsr = obj.value(QLatin1String("fsr")).toBool();
         game.maxHeight = obj.value(QLatin1String("maxHeight")).toInt();
+        game.vibration = obj.value(QLatin1String("vibration")).toBool();
+        game.motionMode = obj.value(QLatin1String("motionMode")).toInt();
+        game.motionSensitivity = obj.value(QLatin1String("motionSensitivity")).toDouble(1.0);
         game.lastPlayed = static_cast<qint64>(obj.value(QLatin1String("lastPlayed")).toDouble());
         // Migration du cache v2 : les icônes automatiques extraites avant le
         // passage à la grande variante sont re-extraites au démarrage (une
@@ -231,7 +234,8 @@ void GameManager::loadLibrary()
 
 // Suit les jeux lancés avec la manette à l'écran : le processus overlay tourne
 // tant qu'au moins un de ces jeux est en cours.
-void GameManager::setGamepadGame(const QString &gameId, bool active, int rotation)
+void GameManager::setGamepadGame(const QString &gameId, bool active, int rotation,
+                                 bool vibration, int motionMode, double motionSensitivity)
 {
     const bool wasActive = gamepadActive();
     if (active)
@@ -242,9 +246,17 @@ void GameManager::setGamepadGame(const QString &gameId, bool active, int rotatio
     if (active && !m_overlayProcess) {
         m_overlayProcess = new QProcess(this);
         m_overlayProcess->setProcessChannelMode(QProcess::MergedChannels);
+        // ce que dit le processus (capteurs et vibreur trouvés, erreurs) va au journal
+        auto overlayOutput = std::make_shared<QString>();
+        connect(m_overlayProcess, &QProcess::readyRead, this, [this, overlayOutput]() {
+            const QString text = QString::fromLocal8Bit(m_overlayProcess->readAll());
+            *overlayOutput += text;
+            for (const QString &line : text.split(QLatin1Char('\n'), Qt::SkipEmptyParts))
+                appendLog(line.trimmed());
+        });
         connect(m_overlayProcess, &QProcess::finished, this,
-                [this](int code, QProcess::ExitStatus) {
-            const QString output = QString::fromLocal8Bit(m_overlayProcess->readAll()).trimmed();
+                [this, overlayOutput](int code, QProcess::ExitStatus) {
+            const QString output = (*overlayOutput + QString::fromLocal8Bit(m_overlayProcess->readAll())).trimmed();
             if (code != 0 && !m_gamepadGames.isEmpty()) {
                 const QString msg = output.isEmpty()
                     ? QStringLiteral("Manette à l'écran : le processus s'est arrêté (code %1).").arg(code)
@@ -256,6 +268,11 @@ void GameManager::setGamepadGame(const QString &gameId, bool active, int rotatio
             m_overlayProcess = nullptr;
         });
         QStringList overlayArgs{QStringLiteral("--gamepad-overlay"), QString::number(rotation)};
+        if (vibration)
+            overlayArgs << QStringLiteral("--vibration");
+        if (motionMode > 0)
+            overlayArgs << QStringLiteral("--motion") << QString::number(motionMode)
+                        << QString::number(motionSensitivity, 'f', 2);
         if (m_gamepadEditOnLaunch) {
             overlayArgs << QStringLiteral("--edit");
             setGamepadEditOnLaunch(false);
@@ -318,6 +335,9 @@ void GameManager::saveLibrary()
         obj.insert(QLatin1String("touchMouse"), game.touchMouse);
         obj.insert(QLatin1String("fsr"), game.fsr);
         obj.insert(QLatin1String("maxHeight"), game.maxHeight);
+        obj.insert(QLatin1String("vibration"), game.vibration);
+        obj.insert(QLatin1String("motionMode"), game.motionMode);
+        obj.insert(QLatin1String("motionSensitivity"), game.motionSensitivity);
         obj.insert(QLatin1String("lastPlayed"), double(game.lastPlayed));
         games.append(obj);
     }
@@ -734,7 +754,8 @@ void GameManager::addGame(const QString &name, const QString &exePath, const QSt
                           const QString &prefixPath, const QString &wineBinary,
                           const QString &protonDir, const QString &iconPath, bool mangohud,
                           bool fullscreen, bool gamepad, bool zink,
-                          bool wayland, bool touchMouse, bool fsr, int maxHeight)
+                          bool wayland, bool touchMouse, bool fsr, int maxHeight,
+                          bool vibration, int motionMode, double motionSensitivity)
 {
     WineGame game;
     game.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -753,6 +774,9 @@ void GameManager::addGame(const QString &name, const QString &exePath, const QSt
     game.touchMouse = touchMouse;
     game.fsr = fsr;
     game.maxHeight = maxHeight;
+    game.vibration = vibration;
+    game.motionMode = qBound(0, motionMode, 2);
+    game.motionSensitivity = qBound(0.25, motionSensitivity, 4.0);
     // Icône automatique : si l'utilisateur n'a pas choisi d'image, tenter
     // l'extraction depuis l'exécutable (sans effet hors .exe / hors icoutils).
     if (game.iconPath.isEmpty()) {
@@ -776,7 +800,8 @@ void GameManager::updateGame(int row, const QString &name, const QString &exePat
                              const QString &args, const QString &prefixPath,
                              const QString &wineBinary, const QString &protonDir,
                              const QString &iconPath, bool mangohud, bool fullscreen,
-                             bool gamepad, bool zink, bool wayland, bool touchMouse, bool fsr, int maxHeight)
+                             bool gamepad, bool zink, bool wayland, bool touchMouse, bool fsr, int maxHeight,
+                             bool vibration, int motionMode, double motionSensitivity)
 {
     if (row < 0 || row >= m_model->rowCount())
         return;
@@ -797,6 +822,9 @@ void GameManager::updateGame(int row, const QString &name, const QString &exePat
     game.touchMouse = touchMouse;
     game.fsr = fsr;
     game.maxHeight = maxHeight;
+    game.vibration = vibration;
+    game.motionMode = qBound(0, motionMode, 2);
+    game.motionSensitivity = qBound(0.25, motionSensitivity, 4.0);
     // Icône automatique : extraction si aucune icône n'est définie, ou
     // re-extraction quand l'exécutable a changé et que l'icône actuelle est
     // celle du cache automatique — une image choisie manuellement reste.
@@ -1000,7 +1028,7 @@ void GameManager::launchGame(int row)
             rotation = direction == QLatin1String("left") ? 270
                      : direction == QLatin1String("inverted") ? 180 : 90;
         }
-        setGamepadGame(game.id, true, rotation);
+        setGamepadGame(game.id, true, rotation, game.vibration, game.motionMode, game.motionSensitivity);
     }
 
     // Pas de mise en veille / extinction d'écran pendant le jeu.

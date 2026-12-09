@@ -27,6 +27,9 @@ struct WineGame {
     bool touchMouse = false; // tactile émulé en souris (pilote Wayland)
     int maxHeight = 0;       // plafond de la résolution vue par le jeu (côté court, 0 = aucun ; pilote Wayland)
     bool fsr = false;        // agrandissement FSR 1 par win32u (nécessite le pilote Wayland)
+    bool vibration = false;  // les vibrations demandées par le jeu font vibrer le téléphone (avec la manette à l'écran)
+    int motionMode = 0;      // 0 aucun, 1 gyroscope → stick droit, 2 inclinaison → stick gauche (axe X)
+    double motionSensitivity = 1.0;
     qint64 lastPlayed = 0;
 };
 
@@ -53,6 +56,9 @@ public:
         TouchMouseRole,
         FsrRole,
         MaxHeightRole,
+        VibrationRole,
+        MotionModeRole,
+        MotionSensitivityRole,
         LastPlayedRole,
         RunningRole
     };
