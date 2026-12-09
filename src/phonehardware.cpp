@@ -9,6 +9,7 @@
 
 #if defined(__linux__)
 #include <dirent.h>
+#include <charconv>
 #include <csignal>
 #include <chrono>
 #include <sys/wait.h>
@@ -354,16 +355,29 @@ namespace PhoneHw
 		{
 			const std::string line = child.buffer.substr(0, eol);
 			child.buffer.erase(0, eol + 1);
-			if (const char* p = std::strstr(line.c_str(), "X="))
+			// "... X=0.01 Y=-0.02 Z=9.8 m/s": read without the locale of the process (sscanf would stop at the
+			// decimal point on a system whose decimal separator is a comma, as in French)
+			double v[3];
+			int found = 0;
+			for (const char* key : {"X=", "Y=", "Z="})
 			{
-				double x, y, z;
-				if (std::sscanf(p, "X=%lf Y=%lf Z=%lf", &x, &y, &z) == 3)
-				{
-					child.value[0] = x;
-					child.value[1] = y;
-					child.value[2] = z;
-					child.received = true;
-				}
+				const size_t at = line.find(key);
+				if (at == std::string::npos)
+					break;
+				size_t end = line.find(' ', at + 2);
+				std::string number = line.substr(at + 2, end == std::string::npos ? std::string::npos : end - at - 2);
+				std::replace(number.begin(), number.end(), ',', '.');
+				const auto result = std::from_chars(number.data(), number.data() + number.size(), v[found]);
+				if (result.ec != std::errc())
+					break;
+				found++;
+			}
+			if (found == 3)
+			{
+				child.value[0] = v[0];
+				child.value[1] = v[1];
+				child.value[2] = v[2];
+				child.received = true;
 			}
 		}
 		if (child.buffer.size() > 4096)
