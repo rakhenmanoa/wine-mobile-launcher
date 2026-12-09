@@ -6,6 +6,7 @@
 #   clpeak      calcul + bande passante mémoire + transfert CPU<->GPU + latence (OpenCL / rusticl)
 #   vkmark      scènes Vulkan
 #   glmark2     scènes OpenGL
+#   gfxmicro    vkbench (bench/vkbench) : fillrate, débit de textures, triangles/s, draw calls/s
 #   benchncnn   réseaux de neurones en Vulkan (ms par modèle)
 #   memtest     bande passante mémoire Vulkan (memtest_vulkan)
 #   llama       llama.cpp backend Vulkan (tokens/s) — demande -m modele.gguf
@@ -14,15 +15,23 @@
 #
 # Pendant chaque passe : fréquence GPU, température, puissance (batterie, débranche le
 # chargeur), puis efficacité (score ou GFLOPS par watt). Médiane sur N passes.
+#
+# Chaque série enregistre ses métadonnées (noyau, pilote, Mesa, fréquences, profil d'énergie,
+# variables d'environnement, date, commande...) dans meta.txt, et ses résultats dans
+# l'historique global ~/gpu-bench/history.csv pour comparer plus tard.
 
 set -u
 
 RUNS=3
 COOLDOWN=20
 LABEL="$(date +%Y%m%d-%H%M%S)"
-OUTROOT="$HOME/gpu-bench"
+OUTROOT="${GPU_BENCH_DIR:-$HOME/gpu-bench}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ARGS="$*"
+SCRIPT_VERSION="bench-gpu 3"
+START_EPOCH="$(date +%s)"
 SIZE="1920x1080"
-TESTS="vkpeak,clpeak,vkmark,glmark2,benchncnn,memtest,llama,sustained,app"
+TESTS="vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,memtest,llama,sustained,app"
 VARIANTS=0
 TIMEOUT=300
 SUSTAIN_SEC=300
@@ -36,7 +45,11 @@ usage() {
 cat <<'E'
 Usage :
   bench-gpu.sh [options]              lancer les tests
-  bench-gpu.sh compare A.csv B.csv    comparer deux summary.csv (A = avant, B = après)
+  bench-gpu.sh compare A B            comparer deux séries (A = avant, B = après) ;
+                                      A et B : nom de série, dossier ou summary.csv ;
+                                      affiche aussi ce qui a changé dans les métadonnées
+  bench-gpu.sh history [REGEX]        évolution des mesures dont "config,outil,mesure"
+                                      correspond à REGEX (ex. 'score|Gpix'), toutes séries
 
 Options :
   -n N        passes par test (défaut 3)
@@ -45,7 +58,7 @@ Options :
   -o DIR      dossier racine des résultats (défaut ~/gpu-bench)
   -s WxH      taille de rendu vkmark/glmark2 (défaut 1920x1080)
   -t LISTE    tests, séparés par des virgules
-              (défaut : vkpeak,clpeak,vkmark,glmark2,benchncnn,memtest,llama,sustained,app)
+              (défaut : vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,memtest,llama,sustained,app)
   -v          ajoute les variantes GMEM et sysmem (tests graphiques seulement)
   -m FICHIER  modèle .gguf pour le test llama
   -x "CMD"    application à mesurer avec MangoHud (test "app"), ex. -x "cemu -g jeu.rpx"
@@ -53,15 +66,33 @@ Options :
   -S SEC      durée du test soutenu (défaut 300)
   -h          aide
 
-Variables : BENCHNCNN_DIR (dossier benchmark de ncnn, défaut ~/ncnn/benchmark),
+Variables : GPU_BENCH_DIR (dossier des résultats, défaut ~/gpu-bench), BENCHNCNN_DIR (dossier benchmark de ncnn, défaut ~/ncnn/benchmark),
             VKPEAK_DEV (indice du GPU, défaut 0), RUSTICL_ENABLE (défaut freedreno).
 E
 }
 
 # ---------------------------------------------------------------- comparaison
+resolve_series() {   # nom de série, dossier ou fichier -> chemin du summary.csv
+    if [ -f "$1" ]; then echo "$1"
+    elif [ -f "$1/summary.csv" ]; then echo "$1/summary.csv"
+    elif [ -f "$OUTROOT/$1/summary.csv" ]; then echo "$OUTROOT/$1/summary.csv"
+    else return 1; fi
+}
+
 compare() {
-    local a="$1" b="$2"
-    [ -r "$a" ] && [ -r "$b" ] || { echo "Fichiers illisibles : $a / $b" >&2; exit 1; }
+    local a b
+    a="$(resolve_series "$1")" || { echo "Série introuvable : $1" >&2; exit 1; }
+    b="$(resolve_series "$2")" || { echo "Série introuvable : $2" >&2; exit 1; }
+    local ma mb
+    ma="$(dirname "$a")/meta.txt"; mb="$(dirname "$b")/meta.txt"
+    if [ -r "$ma" ] && [ -r "$mb" ]; then
+        echo "=== Différences de contexte (avant -> après) ==="
+        awk -F= 'NR==FNR { v=substr($0,index($0,"=")+1); A[$1]=v; next }
+                 { v=substr($0,index($0,"=")+1); k=$1
+                   if (k=="cmdline" || k=="date" || k=="label" || k=="duration_s" || k=="end_date" || k=="temp_gpu_end_C" || k=="loadavg") next
+                   if ((k in A) && A[k]!=v) printf "%-22s %s  ->  %s\n", k, A[k], v }' "$ma" "$mb"
+        echo
+    fi
     awk -F, '
         FNR==1 { next }
         NR==FNR { A[$1","$2","$3]=$4; next }
@@ -78,10 +109,21 @@ compare() {
     exit 0
 }
 
-if [ "${1:-}" = "compare" ]; then
-    [ $# -eq 3 ] || { echo "Usage : $0 compare A.csv B.csv" >&2; exit 1; }
-    compare "$2" "$3"
-fi
+history() {   # $1 = regex sur "config,outil,mesure"
+    local h="$OUTROOT/history.csv" re="${1:-.}"
+    [ -r "$h" ] || { echo "Pas d'historique ($h)" >&2; exit 1; }
+    {
+        echo "config,outil,mesure,date,serie,noyau,pilote,mediane"
+        awk -F, -v re="$re" 'NR>1 && (($9","$10","$11) ~ re) { print $9","$10","$11","$1","$2","$3","$4","$12 }' "$h" \
+            | sort -t, -k1,1 -k2,2 -k3,3 -k4,4
+    } | if command -v column >/dev/null 2>&1; then column -s, -t; else cat; fi
+    exit 0
+}
+
+case "${1:-}" in
+    compare) [ $# -eq 3 ] || { echo "Usage : $0 compare A B" >&2; exit 1; }; compare "$2" "$3" ;;
+    history) history "${2:-}" ;;
+esac
 
 while getopts "n:c:l:o:s:t:vm:x:d:S:h" opt; do
     case "$opt" in
@@ -154,23 +196,42 @@ stop_sampler() {
 }
 trap 'stop_sampler; exit 130' INT TERM
 
-# --------------------------------------------------------------- infos système
-{
-    echo "date: $(date -Is)"
-    echo "label: $LABEL"
-    echo "noyau: $(uname -r)"
-    echo "--- vulkan"
-    vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverName|driverInfo|apiVersion' | sort -u
-    echo "--- devfreq GPU: ${DEVFREQ:-introuvable}"
-    for f in governor min_freq max_freq cur_freq available_frequencies; do
-        [ -n "$DEVFREQ" ] && echo "$f: $(cat "$DEVFREQ/$f" 2>/dev/null)"
-    done
-    echo "--- capteur température GPU: ${GPUTEMP:-introuvable}"
-    echo "--- batterie: ${BATDIR:-introuvable} état: $(cat "$BATDIR/status" 2>/dev/null || echo inconnu)"
-    echo "--- profil d'énergie: $(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo inconnu)"
-    echo "--- variables d'environnement Mesa"
-    env | grep -E '^(MESA|TU_|FD_|ZINK|RUSTICL|LIBGL|VK_|GALLIUM)' | sort
-} > "$OUT/info.txt"
+# --------------------------------------------------------------- métadonnées
+META="$OUT/meta.txt"
+kv() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n\r' '  ')" >> "$META"; }
+: > "$META"
+kv date "$(date -Is)"
+kv label "$LABEL"
+kv cmdline "$0 $ARGS"
+kv script "$SCRIPT_VERSION $(git -C "$SCRIPT_DIR" rev-parse --short HEAD 2>/dev/null)"
+kv host "$(hostname 2>/dev/null)"
+kv modele "$(cat /proc/device-tree/model 2>/dev/null | tr -d '\0')"
+kv os "$( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-}")"
+kv noyau "$(uname -r)"
+kv noyau_build "$(uname -v)"
+kv arch "$(uname -m)"
+kv noyau_cmdline "$(cat /proc/cmdline 2>/dev/null)"
+VKSUM="$(vulkaninfo --summary 2>/dev/null)"
+kv gpu_nom "$(printf '%s\n' "$VKSUM" | awk -F'= ' '/deviceName/ { print $2; exit }')"
+kv vulkan_api "$(printf '%s\n' "$VKSUM" | awk -F'= ' '/apiVersion/ { print $2; exit }')"
+kv pilote_nom "$(printf '%s\n' "$VKSUM" | awk -F'= ' '/driverName/ { print $2; exit }')"
+kv pilote_info "$(printf '%s\n' "$VKSUM" | awk -F'= ' '/driverInfo/ { print $2; exit }')"
+if command -v pacman >/dev/null 2>&1; then
+    kv paquets "$(pacman -Q 2>/dev/null | grep -E '^(linux[a-z0-9-]*|mesa[a-z0-9-]*|vulkan-[a-z0-9-]+|libdrm|llvm-libs|kwin|qt6-base|ncnn|clpeak|mangohud|llama[a-z.-]*) ' | tr '\n' ';')"
+fi
+kv gpu_devfreq "${DEVFREQ:-introuvable}"
+for f in governor min_freq max_freq cur_freq available_frequencies; do
+    [ -n "$DEVFREQ" ] && kv "gpu_$f" "$(cat "$DEVFREQ/$f" 2>/dev/null)"
+done
+for p in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$p" ] && kv "cpu_$(basename "$p")" "$(cat "$p/scaling_governor" 2>/dev/null) $(cat "$p/scaling_min_freq" 2>/dev/null)-$(cat "$p/scaling_max_freq" 2>/dev/null)"
+done
+kv profil_energie "$(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo inconnu)"
+kv batterie "${BATDIR:-introuvable} $(cat "$BATDIR/status" 2>/dev/null) $(cat "$BATDIR/capacity" 2>/dev/null)%"
+kv temp_gpu_debut_C "$(awk -v t="$(read_temp)" 'BEGIN { printf "%.1f", t/1000 }')"
+kv loadavg "$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+kv env_mesa "$(env | grep -E '^(MESA|TU_|FD_|ZINK|RUSTICL|LIBGL|VK_|GALLIUM|MANGOHUD|DXVK|WINE)' | sort | tr '\n' ' ')"
+kv parametres "passes=$RUNS pause=$COOLDOWN taille=$SIZE tests=$TESTS variantes=$VARIANTS soutenu=${SUSTAIN_SEC}s app=${APP_SEC}s"
 
 # ----------------------------------------------------------------- analyseurs
 # Chaque analyseur lit la sortie brute sur stdin et écrit des lignes "mesure valeur".
@@ -201,6 +262,10 @@ parse_fps() {
             match($0,/[Ss]core: *[0-9]+/); v=substr($0,RSTART,RLENGTH); sub(/[Ss]core: */,"",v)
             print "score", v
         }'
+}
+
+parse_vkbench() {
+    awk '!/^#/ && NF==2 && $2+0==$2 { print $1, $2 }'
 }
 
 parse_benchncnn() {
@@ -279,6 +344,7 @@ parser_for() {
         vkpeak) echo parse_vkpeak ;;
         clpeak) echo parse_clpeak ;;
         vkmark|glmark2) echo parse_fps ;;
+        gfxmicro) echo parse_vkbench ;;
         benchncnn) echo parse_benchncnn ;;
         memtest) echo parse_memtest ;;
         llama) echo parse_llama ;;
@@ -307,6 +373,9 @@ have_tool() {   # écrit la raison sur stdout si absent
         clpeak)  command -v clpeak >/dev/null 2>&1 || { echo "clpeak absent"; return 1; } ;;
         vkmark)  command -v vkmark >/dev/null 2>&1 || { echo "vkmark absent"; return 1; } ;;
         glmark2) [ -n "$GL_BIN" ] || { echo "glmark2 absent"; return 1; } ;;
+        gfxmicro)
+            find_vkbench || { echo "vkbench absent (make -C bench/vkbench : gcc, vulkan-headers, vulkan-icd-loader, voir $OUT/vkbench_build.log)"; return 1; }
+            export VKBENCH_BIN ;;
         benchncnn)
             command -v benchncnn >/dev/null 2>&1 || { echo "benchncnn absent"; return 1; }
             [ -d "$BENCHNCNN_DIR" ] || { echo "dossier $BENCHNCNN_DIR introuvable (variable BENCHNCNN_DIR)"; return 1; } ;;
@@ -329,6 +398,7 @@ run_tool() {   # écrit sur stdout ; variables lues dans l'environnement
                         --transfer-bandwidth --kernel-latency ;;
         vkmark)  vkmark -s "$SIZE" -p immediate ;;
         glmark2) "$GL_BIN" --off-screen -s "$SIZE" ;;
+        gfxmicro) "$VKBENCH_BIN" -d "$VKPEAK_DEV" -s "$SIZE" -t 1 ;;
         benchncnn) cd "$BENCHNCNN_DIR" && benchncnn 8 4 0 "$VKPEAK_DEV" 0 ;;
         memtest) timeout "$MEMTEST_SEC" memtest_vulkan ;;
         llama)   llama-bench -m "$LLAMA_MODEL" -ngl 99 -p 512 -n 128 -r 2 ;;
@@ -340,7 +410,22 @@ run_tool() {   # écrit sur stdout ; variables lues dans l'environnement
     esac
 }
 
-is_graphics() { case "$1" in vkmark|glmark2|app) return 0 ;; *) return 1 ;; esac; }
+VKBENCH_BIN=""
+find_vkbench() {
+    local c
+    for c in "$SCRIPT_DIR/vkbench/vkbench" "$(command -v vkbench 2>/dev/null)"; do
+        [ -n "$c" ] && [ -x "$c" ] && { VKBENCH_BIN="$c"; return 0; }
+    done
+    if [ -f "$SCRIPT_DIR/vkbench/Makefile" ] && command -v make >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+        echo "Compilation de vkbench ..." >&2
+        if make -C "$SCRIPT_DIR/vkbench" >"$OUT/vkbench_build.log" 2>&1 && [ -x "$SCRIPT_DIR/vkbench/vkbench" ]; then
+            VKBENCH_BIN="$SCRIPT_DIR/vkbench/vkbench"; return 0
+        fi
+    fi
+    return 1
+}
+
+is_graphics() { case "$1" in vkmark|glmark2|gfxmicro|app) return 0 ;; *) return 1 ;; esac; }
 
 # Configs : nom|variables d'environnement
 CONFIGS=("default|")
@@ -369,6 +454,7 @@ for cfg in "${CONFIGS[@]}"; do
             echo "[$cname] $t : ignoré ($reason)"
             continue
         fi
+        [ "$t" = gfxmicro ] && { find_vkbench; export VKBENCH_BIN; }
         nruns=$RUNS; tmo=$TIMEOUT
         case "$t" in
             sustained) nruns=1; tmo=$((SUSTAIN_SEC + 120)) ;;
@@ -394,7 +480,7 @@ for cfg in "${CONFIGS[@]}"; do
             eff=""
             if [ -n "$power" ]; then
                 eff="$(printf '%s\n' "$metrics" | awk -v p="$power" \
-                    'p>0 && ($1=="score" || $1=="fps_moy" || $1 ~ /(GFLOPS|GIOPS)/) { print $1"_par_W", $2/p }')"
+                    'p>0 && ($1=="score" || $1=="fps_moy" || $1 ~ /(GFLOPS|GIOPS|_s$)/) { print $1"_par_W", $2/p }')"
             fi
             printf '%s\n%s\n' "$metrics" "$eff" | while read -r metric value; do
                 [ -n "$metric" ] && [ -n "$value" ] && echo "$cname,$t,$metric,$i,$value" >> "$RESULTS"
@@ -421,6 +507,17 @@ awk -F, '
         }
     }' "$RESULTS" | sort >> "$SUMMARY"
 
+# ------------------------------------------------------- fin de série + historique
+kv end_date "$(date -Is)"
+kv duration_s "$(( $(date +%s) - START_EPOCH ))"
+kv temp_gpu_end_C "$(awk -v t="$(read_temp)" 'BEGIN { printf "%.1f", t/1000 }')"
+
+metaval() { grep -m1 "^$1=" "$META" | cut -d= -f2- | tr ',' ';'; }
+HIST="$OUTROOT/history.csv"
+[ -s "$HIST" ] || echo "date,serie,noyau,pilote,gpu,gov_gpu,freq_max_gpu,profil,config,tool,metric,median,min,max,runs,dossier" > "$HIST"
+prefix="$(metaval date),$(metaval label),$(metaval noyau),$(metaval pilote_info),$(metaval gpu_nom),$(metaval gpu_governor),$(metaval gpu_max_freq),$(metaval profil_energie)"
+tail -n +2 "$SUMMARY" | sed "s|^|$prefix,|; s|\$|,$OUT|" >> "$HIST"
+
 echo
 echo "=== Synthèse (médiane) ==="
 if command -v column >/dev/null 2>&1; then
@@ -430,4 +527,6 @@ else
 fi
 echo
 echo "Résultats : $SUMMARY"
-echo "Comparer avec une autre série : $0 compare AVANT/summary.csv $SUMMARY"
+echo "Contexte    : $META"
+echo "Historique  : $HIST   (consulter : $0 history REGEX)"
+echo "Comparer avec une autre série : $0 compare AVANT $LABEL"
