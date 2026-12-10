@@ -522,6 +522,10 @@ run_tool() {   # écrit sur stdout ; variables lues dans l'environnement
 VKBENCH_BIN=""
 find_vkbench() {
     local c
+    # recompile si les sources ont changé (make ne fait rien si le binaire est à jour)
+    if [ -f "$SCRIPT_DIR/vkbench/Makefile" ] && command -v make >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+        make -C "$SCRIPT_DIR/vkbench" >"$OUT/vkbench_build.log" 2>&1
+    fi
     for c in "$SCRIPT_DIR/vkbench/vkbench" "$(command -v vkbench 2>/dev/null)"; do
         [ -n "$c" ] && [ -x "$c" ] && { VKBENCH_BIN="$c"; return 0; }
     done
