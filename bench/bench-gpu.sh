@@ -40,7 +40,7 @@ SUSTAIN_SEC=300
 APP_SEC=60
 MEMTEST_SEC=30
 APP_CMD=""
-LLAMA_MODEL=""
+LLAMA_MODEL="${LLAMA_MODEL:-}"
 if [ -z "${BENCHNCNN_DIR:-}" ]; then
     for d in "$HOME/ncnn/benchmark" "$HOME/vkpeak/ncnn/benchmark"; do
         [ -d "$d" ] && { BENCHNCNN_DIR="$d"; break; }
@@ -163,6 +163,7 @@ RESULTS="$OUT/results.csv"
 echo "config,tool,metric,run,value" > "$RESULTS"
 
 # Variables lues par run_tool (lancé dans un bash -c)
+[ -z "$LLAMA_MODEL" ] && LLAMA_MODEL="$(ls "$HOME"/models/*.gguf 2>/dev/null | head -1)"
 export SIZE APP_CMD APP_SEC LLAMA_MODEL BENCHNCNN_DIR SUSTAIN_SEC MEMTEST_SEC VKPEAK_DEV="${VKPEAK_DEV:-0}"
 # Scénarios vkpeak, un processus chacun : un scénario qui plante le GPU n'empoisonne pas les autres
 export VKPEAK_SCENARIOS="${VKPEAK_SCENARIOS:-fp32-scalar,int32-scalar}"
@@ -452,7 +453,7 @@ have_tool() {   # écrit la raison sur stdout si absent
         memtest) command -v memtest_vulkan >/dev/null 2>&1 || { echo "memtest_vulkan absent"; return 1; } ;;
         llama)
             command -v llama-bench >/dev/null 2>&1 || { echo "llama-bench absent"; return 1; }
-            [ -f "$LLAMA_MODEL" ] || { echo "pas de modèle (option -m)"; return 1; } ;;
+            [ -f "$LLAMA_MODEL" ] || { echo "pas de modèle (option -m ou fichier ~/models/*.gguf)"; return 1; } ;;
         app)
             command -v mangohud >/dev/null 2>&1 || { echo "mangohud absent (optionnel : test app ignoré)"; return 1; }
             [ -n "$APP_CMD" ] || { echo "pas de commande (option -x)"; return 1; } ;;
