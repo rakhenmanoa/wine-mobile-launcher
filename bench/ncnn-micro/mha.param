@@ -1,0 +1,6 @@
+7767517
+4 4
+Input q 0 1 q
+Input k 0 1 k
+Input v 0 1 v
+MultiHeadAttention mha 3 1 q k v out 0=768 1=12 2=589824
