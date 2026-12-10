@@ -75,6 +75,9 @@ Options :
   -H MS       règle le délai de détection de blocage du GPU (debugfs hangcheck_period_ms, sudo)
               pendant la série, puis le restaure ; sinon les calculs de plus de ~250 ms sont
               coupés par le noyau (benchncnn vision_transformer, vkpeak vec4...)
+  -q          test rapide : 1 passe, sans pause, tests raccourcis (soutenu 30 s, clpeak 50 ms,
+              benchncnn 2 boucles, llama court) ; série nommée "rapide-..." ; les mesures
+              llama (pp128/tg32) ne se comparent pas à celles d'une série complète
   -h          aide
 
 Variables : CLPEAK_DEVICES (défaut opencl:0,vulkan:0), CLPEAK_MAXMS (défaut 150), VKPEAK_SCENARIOS (défaut fp32-scalar,int32-scalar ; les scénarios vec4 provoquent
@@ -138,11 +141,12 @@ case "${1:-}" in
     history) history "${2:-}" ;;
 esac
 
-while getopts "n:c:l:o:s:t:vm:x:d:S:H:h" opt; do
+QUICK=0; N_SET=0; C_SET=0; L_SET=0; S_SET=0
+while getopts "n:c:l:o:s:t:vm:x:d:S:H:qh" opt; do
     case "$opt" in
-        n) RUNS="$OPTARG" ;;
-        c) COOLDOWN="$OPTARG" ;;
-        l) LABEL="$OPTARG" ;;
+        n) RUNS="$OPTARG"; N_SET=1 ;;
+        c) COOLDOWN="$OPTARG"; C_SET=1 ;;
+        l) LABEL="$OPTARG"; L_SET=1 ;;
         o) OUTROOT="$OPTARG" ;;
         s) SIZE="$OPTARG" ;;
         t) TESTS="$OPTARG" ;;
@@ -150,13 +154,23 @@ while getopts "n:c:l:o:s:t:vm:x:d:S:H:h" opt; do
         m) LLAMA_MODEL="$OPTARG" ;;
         x) APP_CMD="$OPTARG"; case ",$TESTS," in *,app,*) ;; *) TESTS="$TESTS,app" ;; esac ;;
         d) APP_SEC="$OPTARG" ;;
-        S) SUSTAIN_SEC="$OPTARG" ;;
+        S) SUSTAIN_SEC="$OPTARG"; S_SET=1 ;;
+        q) QUICK=1 ;;
         H) HANGCHECK_MS="$OPTARG" ;;
         h) usage; exit 0 ;;
         *) usage; exit 1 ;;
     esac
 done
 
+if [ "$QUICK" = 1 ]; then   # test rapide : une passe, pas de pause, tests raccourcis
+    [ "$N_SET" = 0 ] && RUNS=1
+    [ "$C_SET" = 0 ] && COOLDOWN=0
+    [ "$S_SET" = 0 ] && SUSTAIN_SEC=30
+    [ "$L_SET" = 0 ] && LABEL="rapide-$LABEL"
+    CLPEAK_MAXMS="${CLPEAK_MAXMS:-50}"
+    BENCHNCNN_LOOPS="${BENCHNCNN_LOOPS:-2}"
+    LLAMA_ARGS="${LLAMA_ARGS:--p 128 -n 32 -r 1}"
+fi
 OUT="$OUTROOT/$LABEL"
 mkdir -p "$OUT/raw" || { echo "Impossible de créer $OUT" >&2; exit 1; }
 RESULTS="$OUT/results.csv"
@@ -164,6 +178,7 @@ echo "config,tool,metric,run,value" > "$RESULTS"
 
 # Variables lues par run_tool (lancé dans un bash -c)
 [ -z "$LLAMA_MODEL" ] && LLAMA_MODEL="$(ls "$HOME"/models/*.gguf 2>/dev/null | head -1)"
+export BENCHNCNN_LOOPS="${BENCHNCNN_LOOPS:-8}" LLAMA_ARGS="${LLAMA_ARGS:--p 512 -n 128 -r 2}"
 export SIZE APP_CMD APP_SEC LLAMA_MODEL BENCHNCNN_DIR SUSTAIN_SEC MEMTEST_SEC VKPEAK_DEV="${VKPEAK_DEV:-0}"
 # Scénarios vkpeak, un processus chacun : un scénario qui plante le GPU n'empoisonne pas les autres
 export VKPEAK_SCENARIOS="${VKPEAK_SCENARIOS:-fp32-scalar,int32-scalar}"
@@ -429,11 +444,13 @@ get_metrics() {   # outil, sortie brute, échantillons, dossier MangoHud
 }
 
 # -------------------------------------------------------------- commandes test
-GL_BIN=""
-for c in glmark2-es2-wayland glmark2-wayland glmark2-es2 glmark2; do
-    command -v "$c" >/dev/null 2>&1 && { GL_BIN="$c"; break; }
-done
-export GL_BIN
+# glmark2 : variantes essayées selon la session (Wayland, X11, sinon DRM direct sur TTY)
+GL_BINS=""
+_gl_add() { local c; for c in "$@"; do command -v "$c" >/dev/null 2>&1 && GL_BINS="$GL_BINS $c"; done; }
+[ -n "${WAYLAND_DISPLAY:-}" ] && _gl_add glmark2-es2-wayland glmark2-wayland
+[ -n "${DISPLAY:-}" ] && _gl_add glmark2-es2 glmark2
+_gl_add glmark2-es2-drm glmark2-drm
+export GL_BINS
 
 have_tool() {   # écrit la raison sur stdout si absent
     case "$1" in
@@ -443,7 +460,7 @@ have_tool() {   # écrit la raison sur stdout si absent
             command -v clpeak >/dev/null 2>&1 || { echo "clpeak absent"; return 1; }
             command -v python3 >/dev/null 2>&1 || { echo "python3 absent (lecture du JSON de clpeak)"; return 1; } ;;
         vkmark)  command -v vkmark >/dev/null 2>&1 || { echo "vkmark absent"; return 1; } ;;
-        glmark2) [ -n "$GL_BIN" ] || { echo "glmark2 absent"; return 1; } ;;
+        glmark2) [ -n "$GL_BINS" ] || { echo "glmark2 absent"; return 1; } ;;
         gfxmicro)
             find_vkbench || { echo "vkbench absent (make -C bench/vkbench : gcc, vulkan-headers, vulkan-icd-loader, voir $OUT/vkbench_build.log)"; return 1; }
             export VKBENCH_BIN ;;
@@ -469,12 +486,29 @@ run_tool() {   # écrit sur stdout ; variables lues dans l'environnement
             for sc in ${VKPEAK_SCENARIOS//,/ }; do vkpeak "$VKPEAK_DEV" "$sc" 2>&1 | grep -v '^MESA'; done ;;
         clpeak)  clpeak --devices "$CLPEAK_DEVICES" --compute --bandwidth --latency \
                         --max-time-gpu "$CLPEAK_MAXMS" -o "$MH_DIR/clpeak.json" ;;
-        vkmark)  vkmark -s "$SIZE" -p immediate ;;
-        glmark2) "$GL_BIN" --off-screen -s "$SIZE" ;;
+        vkmark)
+            # sans affichage (TTY) : surface headless ; sinon plusieurs modes de présentation
+            local a o ok=1
+            for a in "--winsys headless" "--winsys headless -p immediate" "--winsys display -p fifo" "-p immediate" "-p fifo"; do
+                echo "### vkmark $a"
+                o="$(vkmark $a -s "$SIZE" 2>&1)"; echo "$o"
+                if printf '%s\n' "$o" | grep -q 'vkmark Score'; then ok=0; break; fi
+            done
+            return $ok ;;
+        glmark2)
+            local b opt o ok=1
+            for b in $GL_BINS; do
+                for opt in "--off-screen" ""; do
+                    echo "### $b $opt"
+                    o="$("$b" $opt -s "$SIZE" 2>&1)"; echo "$o"
+                    if printf '%s\n' "$o" | grep -qi 'score: *[0-9]'; then ok=0; break 2; fi
+                done
+            done
+            return $ok ;;
         gfxmicro) "$VKBENCH_BIN" -d "$VKPEAK_DEV" -s "$SIZE" -t 1 ;;
-        benchncnn) cd "$BENCHNCNN_DIR" && benchncnn 8 4 0 "$VKPEAK_DEV" 0 ;;
+        benchncnn) cd "$BENCHNCNN_DIR" && benchncnn "$BENCHNCNN_LOOPS" 4 0 "$VKPEAK_DEV" 0 ;;
         memtest) timeout "$MEMTEST_SEC" memtest_vulkan ;;
-        llama)   llama-bench -m "$LLAMA_MODEL" -ngl 99 -p 512 -n 128 -r 2 ;;
+        llama)   llama-bench -m "$LLAMA_MODEL" -ngl 99 $LLAMA_ARGS ;;
         sustained)
             local end=$((SECONDS + SUSTAIN_SEC))
             while [ "$SECONDS" -lt "$end" ]; do vkpeak "$VKPEAK_DEV" fp32-scalar 2>/dev/null | grep 'fp32-scalar'; done ;;

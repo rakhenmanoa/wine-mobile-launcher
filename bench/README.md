@@ -53,7 +53,7 @@ Utilisation seul : `vkbench -l` (liste des GPU), `vkbench -d 0 -s 1920x1080 -t 1
 
 Options : `-n` passes, `-c` pause (s), `-l` nom de la série, `-o` dossier, `-s` taille,
 `-t` tests, `-v` variantes GMEM/sysmem (tests graphiques), `-m` modèle gguf,
-`-x` application, `-d` durée application, `-S` durée test soutenu, `-h` aide.
+`-q` test rapide (1 passe, sans pause, tests raccourcis ; série « rapide-… », llama non comparable aux séries complètes), `-x` application, `-d` durée application, `-S` durée test soutenu, `-h` aide.
 
 Variables : `GPU_BENCH_DIR` (résultats, défaut `~/gpu-bench`), `BENCHNCNN_DIR`
 (dossier `benchmark` de ncnn, défaut `~/ncnn/benchmark`), `VKPEAK_DEV`, `RUSTICL_ENABLE`.
@@ -75,3 +75,11 @@ GPU, governor, fréquence max, profil, config, outil, mesure, médiane, min, max
 
 `compare A B` affiche d'abord ce qui a changé dans le contexte (noyau, pilote, paquets,
 variables...), puis le delta de chaque mesure. `history REGEX` suit une mesure dans le temps.
+
+## vkmark et glmark2 sans affichage (TTY)
+
+Sur un TTY (ni `WAYLAND_DISPLAY` ni `DISPLAY`), le script essaie automatiquement
+plusieurs réglages jusqu'à obtenir un score : vkmark avec `--winsys headless`, puis
+`display` (limité à la fréquence de l'écran) ; glmark2 en Wayland, X11, puis DRM
+direct (`glmark2-es2-drm`, qui exige qu'aucun compositeur ne tienne le DRM).
+Les tentatives sont visibles dans `raw/*_vkmark_run1.txt` (lignes `###`).
