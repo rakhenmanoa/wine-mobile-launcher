@@ -13,6 +13,7 @@ Les outils absents sont ignorés (la raison est affichée).
 | memtest | memtest_vulkan | hors défaut : incompatible avec Turnip (zone de 1,75 Go demandée, limite de 128 Mo) ; utiliser clpeak |
 | llama | llama-bench (backend Vulkan) | tokens/s, avec `-m modele.gguf` |
 | sustained | vkpeak en boucle | chute de perf, fréquence et température dans la durée |
+| xfermicro | vkbench `-T xfer` | vitesse du CPU qui écrit/lit en mémoire visible par le GPU (par type de mémoire), soumissions/s avec et sans attente de fence, petites mises à jour (256 o à 1 Mo) comme DXVK |
 | app | MangoHud | fps moyens, 1 % et 0,1 % bas d'une application, avec `-x "commande"` (optionnel : ajouté automatiquement avec `-x`, ignoré si MangoHud est absent) |
 
 À chaque passe : fréquence GPU, température et puissance (batterie, **débrancher le chargeur**),

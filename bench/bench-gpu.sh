@@ -7,6 +7,7 @@
 #   vkmark      scènes Vulkan
 #   glmark2     scènes OpenGL
 #   gfxmicro    vkbench (bench/vkbench) : fillrate, débit de textures, triangles/s, draw calls/s
+#   xfermicro   vkbench -T xfer : écriture/lecture du CPU en mémoire GPU, soumissions/s, petites mises à jour
 #   benchncnn   réseaux de neurones en Vulkan (ms par modèle)
 #   memtest     memtest_vulkan (hors défaut : incompatible Turnip, maxStorageBufferRange de 128 Mo)
 #   llama       llama.cpp backend Vulkan (tokens/s) — demande -m modele.gguf
@@ -32,7 +33,7 @@ ARGS="$*"
 SCRIPT_VERSION="bench-gpu 3"
 START_EPOCH="$(date +%s)"
 SIZE="1920x1080"
-TESTS="vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,llama,sustained"
+TESTS="vkpeak,clpeak,vkmark,glmark2,gfxmicro,xfermicro,benchncnn,llama,sustained"
 [ -n "${APP_CMD:-}" ] && TESTS="$TESTS,app"
 VARIANTS=0
 TIMEOUT=300
@@ -66,7 +67,7 @@ Options :
   -o DIR      dossier racine des résultats (défaut ~/gpu-bench)
   -s WxH      taille de rendu vkmark/glmark2 (défaut 1920x1080)
   -t LISTE    tests, séparés par des virgules
-              (défaut : vkpeak,clpeak,vkmark,glmark2,gfxmicro,benchncnn,llama,sustained,app ; memtest en option)
+              (défaut : vkpeak,clpeak,vkmark,glmark2,gfxmicro,xfermicro,benchncnn,llama,sustained,app ; memtest en option)
   -v          ajoute les variantes GMEM et sysmem (tests graphiques seulement)
   -m FICHIER  modèle .gguf pour le test llama
   -x "CMD"    application à mesurer avec MangoHud (test "app"), ex. -x "cemu -g jeu.rpx"
@@ -427,7 +428,7 @@ parser_for() {
     case "$1" in
         vkpeak) echo parse_vkpeak ;;
         vkmark|glmark2) echo parse_fps ;;
-        gfxmicro) echo parse_vkbench ;;
+        gfxmicro|xfermicro) echo parse_vkbench ;;
         benchncnn) echo parse_benchncnn ;;
         memtest) echo parse_memtest ;;
         llama) echo parse_llama ;;
@@ -461,7 +462,7 @@ have_tool() {   # écrit la raison sur stdout si absent
             command -v python3 >/dev/null 2>&1 || { echo "python3 absent (lecture du JSON de clpeak)"; return 1; } ;;
         vkmark)  command -v vkmark >/dev/null 2>&1 || { echo "vkmark absent"; return 1; } ;;
         glmark2) [ -n "$GL_BINS" ] || { echo "glmark2 absent"; return 1; } ;;
-        gfxmicro)
+        gfxmicro|xfermicro)
             find_vkbench || { echo "vkbench absent (make -C bench/vkbench : gcc, vulkan-headers, vulkan-icd-loader, voir $OUT/vkbench_build.log)"; return 1; }
             export VKBENCH_BIN ;;
         benchncnn)
@@ -506,6 +507,7 @@ run_tool() {   # écrit sur stdout ; variables lues dans l'environnement
             done
             return $ok ;;
         gfxmicro) "$VKBENCH_BIN" -d "$VKPEAK_DEV" -s "$SIZE" -t 1 ;;
+        xfermicro) "$VKBENCH_BIN" -d "$VKPEAK_DEV" -T xfer -t 1 ;;
         benchncnn) cd "$BENCHNCNN_DIR" && benchncnn "$BENCHNCNN_LOOPS" 4 0 "$VKPEAK_DEV" 0 ;;
         memtest) timeout "$MEMTEST_SEC" memtest_vulkan ;;
         llama)   llama-bench -m "$LLAMA_MODEL" -ngl 99 $LLAMA_ARGS ;;
@@ -561,7 +563,7 @@ for cfg in "${CONFIGS[@]}"; do
             echo "[$cname] $t : ignoré ($reason)"
             continue
         fi
-        [ "$t" = gfxmicro ] && { find_vkbench; export VKBENCH_BIN; }
+        case "$t" in gfxmicro|xfermicro) find_vkbench; export VKBENCH_BIN ;; esac
         nruns=$RUNS; tmo=$TIMEOUT
         case "$t" in
             sustained) nruns=1; tmo=$((SUSTAIN_SEC + 120)) ;;

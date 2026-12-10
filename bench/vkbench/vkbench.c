@@ -529,6 +529,171 @@ static void run_test(const Test *t)
     fflush(stdout);
 }
 
+// ------------------------------------------------- transferts CPU <-> GPU (xfer)
+static void flag_str(VkMemoryPropertyFlags f, char *s)
+{
+    int k = 0;
+    if (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)  s[k++] = 'D';
+    if (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)  s[k++] = 'V';
+    if (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) s[k++] = 'C';
+    if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)   s[k++] = 'H';
+    s[k] = 0;
+}
+
+// Débit médian (Go/s) d'un memcpy du CPU ; d ou s est de la mémoire mappée du GPU.
+__attribute__((noinline))
+static double copy_rate(void *d, const void *s, size_t n)
+{
+    double v[32];
+    int k = 0;
+    memcpy(d, s, n);                                  // première touche des pages
+    __asm__ volatile("" ::: "memory");
+    double t0 = now();
+    while (k < 32 && (k < 3 || now() - t0 < budget * 0.5)) {
+        double a = now();
+        memcpy(d, s, n);
+        __asm__ volatile("" ::: "memory");
+        v[k++] = (double)n / (now() - a) / 1e9;
+        if (now() - t0 > 3.0) break;                  // mémoire très lente : on s'arrête
+    }
+    return median(v, k);
+}
+
+static void bench_hostmem(void)
+{
+    const VkDeviceSize size = 32u << 20;
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer b;
+    VK(vkCreateBuffer(dev, &bci, NULL, &b));
+    VkMemoryRequirements r;
+    vkGetBufferMemoryRequirements(dev, b, &r);
+    char *ram = malloc(size);
+    memset(ram, 0x5a, size);
+    for (uint32_t i = 0; i < memprops.memoryTypeCount; i++) {
+        VkMemoryPropertyFlags f = memprops.memoryTypes[i].propertyFlags;
+        if (!(r.memoryTypeBits & (1u << i)) || !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+        VkMemoryAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                    .allocationSize = r.size, .memoryTypeIndex = i };
+        VkDeviceMemory m;
+        if (vkAllocateMemory(dev, &ai, NULL, &m) != VK_SUCCESS) continue;
+        void *p = NULL;
+        if (vkMapMemory(dev, m, 0, size, 0, &p) != VK_SUCCESS) { vkFreeMemory(dev, m, NULL); continue; }
+        char fs[8];
+        flag_str(f, fs);
+        printf("hostmem_%s_t%u_cpu_write_GBps %.4f\n", fs, i, copy_rate(p, ram, size));
+        printf("hostmem_%s_t%u_cpu_read_GBps %.4f\n", fs, i, copy_rate(ram, p, size));
+        fflush(stdout);
+        vkUnmapMemory(dev, m);
+        vkFreeMemory(dev, m, NULL);
+    }
+    free(ram);
+    vkDestroyBuffer(dev, b, NULL);
+}
+
+static void bench_submit(void)
+{
+    VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    VkCommandBuffer c;
+    VK(vkAllocateCommandBuffers(dev, &ai, &c));
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                    .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT };
+    VK(vkBeginCommandBuffer(c, &bi));
+    VK(vkEndCommandBuffer(c));
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c };
+    enum { NW = 1000, NN = 5000 };
+    double lat[32], thr[32];
+    int k = 0;
+    double t0 = now();
+    while (k < 32 && (k < 3 || now() - t0 < budget)) {
+        double a = now();
+        for (int i = 0; i < NW; i++) {                // soumission + attente de fence à chaque fois
+            VK(vkResetFences(dev, 1, &fence));
+            VK(vkQueueSubmit(queue, 1, &si, fence));
+            VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+        }
+        lat[k] = (now() - a) / NW * 1e6;
+        a = now();
+        for (int i = 0; i < NN - 1; i++)              // soumissions à la chaîne, une seule attente
+            VK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+        VK(vkResetFences(dev, 1, &fence));
+        VK(vkQueueSubmit(queue, 1, &si, fence));
+        VK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+        thr[k] = (double)NN / (now() - a) / 1e3;
+        k++;
+    }
+    printf("submit_roundtrip_us %.3f\n", median(lat, k));
+    printf("submit_nowait_Ksub_s %.3f\n", median(thr, k));
+    fflush(stdout);
+    vkFreeCommandBuffers(dev, cpool, 1, &c);
+}
+
+// Envoi de nombreuses petites mises à jour (écriture CPU en mémoire visible + copie GPU), comme DXVK.
+static void bench_upload(void)
+{
+    const VkDeviceSize total = 32u << 20;
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = total,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkBuffer stg, dl;
+    VK(vkCreateBuffer(dev, &bci, NULL, &stg));
+    VK(vkCreateBuffer(dev, &bci, NULL, &dl));
+    VkMemoryRequirements r;
+    vkGetBufferMemoryRequirements(dev, stg, &r);
+    VkDeviceMemory ms = alloc_mem(r, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    vkGetBufferMemoryRequirements(dev, dl, &r);
+    VkDeviceMemory md = alloc_mem(r, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VK(vkBindBufferMemory(dev, stg, ms, 0));
+    VK(vkBindBufferMemory(dev, dl, md, 0));
+    char *p;
+    VK(vkMapMemory(dev, ms, 0, total, 0, (void **)&p));
+    static const uint32_t sizes[] = { 256, 4096, 65536, 1048576 };
+    char *src = malloc(1u << 20);
+    memset(src, 0x5a, 1u << 20);
+    VkBufferCopy *reg = malloc(sizeof(VkBufferCopy) * 512);
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+        uint32_t S = sizes[si], B = (uint32_t)(total / S);
+        if (B > 512) B = 512;
+        for (uint32_t i = 0; i < B; i++) reg[i] = (VkBufferCopy){ (VkDeviceSize)i * S, (VkDeviceSize)i * S, S };
+        double v[32], w[32];
+        int k = 0;
+        double t0 = now();
+        while (k < 32 && (k < 3 || now() - t0 < budget)) {
+            double a = now();
+            for (uint32_t i = 0; i < B; i++) memcpy(p + (size_t)i * S, src, S);
+            __asm__ volatile("" ::: "memory");
+            double b = now();
+            cmd_begin(0);
+            vkCmdCopyBuffer(cb, stg, dl, B, reg);
+            cmd_end(0);
+            submit_wait();
+            double c = now();
+            w[k] = (double)B * S / (b - a) / 1e9;
+            v[k] = (double)B * S / (c - a) / 1e9;
+            k++;
+        }
+        printf("upload_%uB_cpu_write_GBps %.4f\n", S, median(w, k));
+        printf("upload_%uB_total_GBps %.4f\n", S, median(v, k));
+        fflush(stdout);
+    }
+    free(reg);
+    free(src);
+    vkUnmapMemory(dev, ms);
+    vkDestroyBuffer(dev, stg, NULL);
+    vkDestroyBuffer(dev, dl, NULL);
+    vkFreeMemory(dev, ms, NULL);
+    vkFreeMemory(dev, md, NULL);
+}
+
+static void run_xfer(void)
+{
+    bench_hostmem();
+    bench_submit();
+    bench_upload();
+}
+
 static void usage(const char *p)
 {
     fprintf(stderr,
@@ -537,7 +702,7 @@ static void usage(const char *p)
         "  -s WxH      taille de la cible (défaut 1920x1080)\n"
         "  -g N        taille de la grille de triangles (défaut 1024 => 2 M triangles)\n"
         "  -t SEC      durée de mesure par test (défaut 1.0)\n"
-        "  -T LISTE    tests : fill,blend,tex,tri,draw,drawpc (défaut tous)\n"
+        "  -T LISTE    tests : fill,blend,tex,tri,draw,drawpc (défaut tous), xfer (transferts CPU/GPU, à part)\n"
         "  -l          liste les GPU\n", p);
 }
 
@@ -581,6 +746,7 @@ int main(int argc, char **argv)
     char *list_copy = strdup(tests);
     for (char *tok = strtok(list_copy, ","); tok; tok = strtok(NULL, ",")) {
         int found = 0;
+        if (!strcmp(tok, "xfer")) { run_xfer(); continue; }
         for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++)
             if (!strcmp(tok, all[i].name)) { run_test(&all[i]); found = 1; }
         if (!found) fprintf(stderr, "vkbench: test inconnu \"%s\"\n", tok);
