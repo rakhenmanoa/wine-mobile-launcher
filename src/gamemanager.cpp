@@ -514,6 +514,13 @@ QProcessEnvironment GameManager::runnerEnvironment(const Runner &runner,
         env.insert(QStringLiteral("SteamAppId"), QStringLiteral("0"));
     if (!env.contains(QStringLiteral("PROTONFIXES_DISABLE")))
         env.insert(QStringLiteral("PROTONFIXES_DISABLE"), QStringLiteral("1"));
+    // Le Config.json de GE-Proton active ProfileStats : FEX chronomètre alors
+    // chaque compilation, chaque verrou de la table de blocs et chaque signal
+    // (isb + lecture du compteur), pour des statistiques que seul MangoHud
+    // affiche. Mesuré sur Dark Souls III : ~41 fps contre 28-37 avec.
+    // Une valeur déjà définie par l'utilisateur reste prioritaire.
+    if (!env.contains(QStringLiteral("FEX_PROFILESTATS")))
+        env.insert(QStringLiteral("FEX_PROFILESTATS"), QStringLiteral("0"));
     return env;
 }
 
