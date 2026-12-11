@@ -31,6 +31,7 @@ struct WineGame {
     int motionMode = 0;      // 0 aucun, 1 gyroscope → stick droit, 2 inclinaison → stick gauche (axe X)
     double motionSensitivity = 1.0;
     bool fexStats = false;   // statistiques internes de FEX (FEX_PROFILESTATS), seulement utiles à MangoHud ; coûteuses
+    int fpsLimit = 0;        // limiteur d'images par seconde (DXVK_FRAME_RATE), 0 = aucun
     qint64 lastPlayed = 0;
 };
 
@@ -61,6 +62,7 @@ public:
         MotionModeRole,
         MotionSensitivityRole,
         FexStatsRole,
+        FpsLimitRole,
         LastPlayedRole,
         RunningRole
     };

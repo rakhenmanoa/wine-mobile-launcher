@@ -65,7 +65,7 @@ public:
                              bool gamepad = false, bool zink = false,
                              bool wayland = false, bool touchMouse = false, bool fsr = false, int maxHeight = 0,
                              bool vibration = false, int motionMode = 0, double motionSensitivity = 1.0,
-                             bool fexStats = false);
+                             bool fexStats = false, int fpsLimit = 0);
     Q_INVOKABLE void updateGame(int row, const QString &name, const QString &exePath,
                                 const QString &args, const QString &prefixPath,
                                 const QString &wineBinary, const QString &protonDir,
@@ -73,7 +73,7 @@ public:
                                 bool gamepad = false, bool zink = false,
                              bool wayland = false, bool touchMouse = false, bool fsr = false, int maxHeight = 0,
                              bool vibration = false, int motionMode = 0, double motionSensitivity = 1.0,
-                             bool fexStats = false);
+                             bool fexStats = false, int fpsLimit = 0);
     Q_INVOKABLE void removeGame(int row);
     // Re-extrait l'icône de l'exécutable d'un jeu (remplace l'icône actuelle).
     Q_INVOKABLE void refreshIcon(int row);

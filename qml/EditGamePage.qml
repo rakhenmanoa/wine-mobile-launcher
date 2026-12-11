@@ -38,6 +38,7 @@ Kirigami.ScrollablePage {
             motionModeBox.currentIndex = g.motionMode
             motionSensitivitySlider.value = g.motionSensitivity
             fexStatsCheck.checked = g.fexStats
+            fpsLimitBox.currentIndex = Math.max(0, fpsLimitBox.values.indexOf(g.fpsLimit))
         }
         loaded = true
     }
@@ -82,7 +83,8 @@ Kirigami.ScrollablePage {
                                    maxHeightBox.values[maxHeightBox.currentIndex],
                                    vibrationCheck.checked, motionModeBox.currentIndex,
                                    motionSensitivitySlider.value,
-                                   fexStatsCheck.checked)
+                                   fexStatsCheck.checked,
+                                   fpsLimitBox.values[fpsLimitBox.currentIndex])
         } else {
             GameManager.addGame(nameField.text, exeField.text, argsField.text,
                                 prefixField.text, wineField.text, protonField.text,
@@ -92,7 +94,8 @@ Kirigami.ScrollablePage {
                                    maxHeightBox.values[maxHeightBox.currentIndex],
                                    vibrationCheck.checked, motionModeBox.currentIndex,
                                    motionSensitivitySlider.value,
-                                   fexStatsCheck.checked)
+                                   fexStatsCheck.checked,
+                                   fpsLimitBox.values[fpsLimitBox.currentIndex])
         }
         if (closePage)
             applicationWindow().pageStack.layers.clear()
@@ -245,6 +248,15 @@ Kirigami.ScrollablePage {
 
                 Layout.fillWidth: true
                 text: "Statistiques FEX pour MangoHud (ralentit le jeu)"
+            }
+
+            QQC2.ComboBox {
+                id: fpsLimitBox
+                Kirigami.FormData.label: "Limite d'images :"
+                readonly property var values: [0, 20, 24, 30, 40, 45, 60, 90, 120]
+                Layout.fillWidth: true
+                model: ["Aucune limite", "20 fps", "24 fps", "30 fps", "40 fps", "45 fps", "60 fps", "90 fps", "120 fps"]
+                onActivated: root.scheduleSave()
             }
 
             RowLayout {

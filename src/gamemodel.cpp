@@ -36,6 +36,7 @@ QVariant GameModel::data(const QModelIndex &index, int role) const
     case MotionModeRole:  return g.motionMode;
     case MotionSensitivityRole: return g.motionSensitivity;
     case FexStatsRole:    return g.fexStats;
+    case FpsLimitRole:    return g.fpsLimit;
     case LastPlayedRole:  return g.lastPlayed;
     case RunningRole:     return m_runningIds.contains(g.id);
     }
@@ -65,6 +66,7 @@ QHash<int, QByteArray> GameModel::roleNames() const
         {MotionModeRole, "motionMode"},
         {MotionSensitivityRole, "motionSensitivity"},
         {FexStatsRole,   "fexStats"},
+        {FpsLimitRole,   "fpsLimit"},
         {LastPlayedRole, "lastPlayed"},
         {RunningRole,    "running"}
     };
@@ -97,6 +99,7 @@ QVariantMap GameModel::get(int row) const
         {"motionMode", g.motionMode},
         {"motionSensitivity", g.motionSensitivity},
         {"fexStats", g.fexStats},
+        {"fpsLimit", g.fpsLimit},
         {"lastPlayed", g.lastPlayed},
         {"running",    m_runningIds.contains(g.id)}
     };

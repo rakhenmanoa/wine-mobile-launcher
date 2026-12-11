@@ -212,6 +212,7 @@ void GameManager::loadLibrary()
         game.motionMode = obj.value(QLatin1String("motionMode")).toInt();
         game.motionSensitivity = obj.value(QLatin1String("motionSensitivity")).toDouble(1.0);
         game.fexStats = obj.value(QLatin1String("fexStats")).toBool();
+        game.fpsLimit = qBound(0, obj.value(QLatin1String("fpsLimit")).toInt(), 240);
         game.lastPlayed = static_cast<qint64>(obj.value(QLatin1String("lastPlayed")).toDouble());
         // Migration du cache v2 : les icônes automatiques extraites avant le
         // passage à la grande variante sont re-extraites au démarrage (une
@@ -340,6 +341,7 @@ void GameManager::saveLibrary()
         obj.insert(QLatin1String("motionMode"), game.motionMode);
         obj.insert(QLatin1String("motionSensitivity"), game.motionSensitivity);
         obj.insert(QLatin1String("fexStats"), game.fexStats);
+        obj.insert(QLatin1String("fpsLimit"), game.fpsLimit);
         obj.insert(QLatin1String("lastPlayed"), double(game.lastPlayed));
         games.append(obj);
     }
@@ -768,7 +770,7 @@ void GameManager::addGame(const QString &name, const QString &exePath, const QSt
                           bool fullscreen, bool gamepad, bool zink,
                           bool wayland, bool touchMouse, bool fsr, int maxHeight,
                           bool vibration, int motionMode, double motionSensitivity,
-                          bool fexStats)
+                          bool fexStats, int fpsLimit)
 {
     WineGame game;
     game.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -791,6 +793,7 @@ void GameManager::addGame(const QString &name, const QString &exePath, const QSt
     game.motionMode = qBound(0, motionMode, 2);
     game.motionSensitivity = qBound(0.25, motionSensitivity, 4.0);
     game.fexStats = fexStats;
+    game.fpsLimit = qBound(0, fpsLimit, 240);
     // Icône automatique : si l'utilisateur n'a pas choisi d'image, tenter
     // l'extraction depuis l'exécutable (sans effet hors .exe / hors icoutils).
     if (game.iconPath.isEmpty()) {
@@ -816,7 +819,7 @@ void GameManager::updateGame(int row, const QString &name, const QString &exePat
                              const QString &iconPath, bool mangohud, bool fullscreen,
                              bool gamepad, bool zink, bool wayland, bool touchMouse, bool fsr, int maxHeight,
                              bool vibration, int motionMode, double motionSensitivity,
-                             bool fexStats)
+                             bool fexStats, int fpsLimit)
 {
     if (row < 0 || row >= m_model->rowCount())
         return;
@@ -841,6 +844,7 @@ void GameManager::updateGame(int row, const QString &name, const QString &exePat
     game.motionMode = qBound(0, motionMode, 2);
     game.motionSensitivity = qBound(0.25, motionSensitivity, 4.0);
     game.fexStats = fexStats;
+    game.fpsLimit = qBound(0, fpsLimit, 240);
     // Icône automatique : extraction si aucune icône n'est définie, ou
     // re-extraction quand l'exécutable a changé et que l'icône actuelle est
     // celle du cache automatique — une image choisie manuellement reste.
@@ -925,6 +929,12 @@ void GameManager::launchGame(int row)
     auto *proc = new QProcess(this);
     {
         QProcessEnvironment gameEnv = runnerEnvironment(runner, prefix, game.fexStats);
+        // Limiteur d'images (DXVK : Direct3D 9/10/11). Une valeur déjà définie
+        // dans l'environnement de l'utilisateur reste prioritaire.
+        if (game.fpsLimit > 0 && !gameEnv.contains(QStringLiteral("DXVK_FRAME_RATE"))) {
+            gameEnv.insert(QStringLiteral("DXVK_FRAME_RATE"), QString::number(game.fpsLimit));
+            appendLog(QStringLiteral("Limiteur d'images : %1 fps.").arg(game.fpsLimit));
+        }
         if (game.zink) {
             // OpenGL (wined3d) traduit en Vulkan par Mesa Zink
             gameEnv.insert(QStringLiteral("MESA_LOADER_DRIVER_OVERRIDE"), QStringLiteral("zink"));
