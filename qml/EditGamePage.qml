@@ -37,6 +37,7 @@ Kirigami.ScrollablePage {
             vibrationCheck.checked = g.vibration
             motionModeBox.currentIndex = g.motionMode
             motionSensitivitySlider.value = g.motionSensitivity
+            fexStatsCheck.checked = g.fexStats
         }
         loaded = true
     }
@@ -80,7 +81,8 @@ Kirigami.ScrollablePage {
                                    waylandCheck.checked, touchMouseCheck.checked, fsrCheck.checked,
                                    maxHeightBox.values[maxHeightBox.currentIndex],
                                    vibrationCheck.checked, motionModeBox.currentIndex,
-                                   motionSensitivitySlider.value)
+                                   motionSensitivitySlider.value,
+                                   fexStatsCheck.checked)
         } else {
             GameManager.addGame(nameField.text, exeField.text, argsField.text,
                                 prefixField.text, wineField.text, protonField.text,
@@ -89,7 +91,8 @@ Kirigami.ScrollablePage {
                                    waylandCheck.checked, touchMouseCheck.checked, fsrCheck.checked,
                                    maxHeightBox.values[maxHeightBox.currentIndex],
                                    vibrationCheck.checked, motionModeBox.currentIndex,
-                                   motionSensitivitySlider.value)
+                                   motionSensitivitySlider.value,
+                                   fexStatsCheck.checked)
         }
         if (closePage)
             applicationWindow().pageStack.layers.clear()
@@ -234,6 +237,14 @@ Kirigami.ScrollablePage {
 
                 Layout.fillWidth: true
                 text: "Overlay MangoHud (FPS, CPU/GPU)"
+            }
+
+            QQC2.CheckBox {
+                id: fexStatsCheck
+                onToggled: root.scheduleSave()
+
+                Layout.fillWidth: true
+                text: "Statistiques FEX pour MangoHud (ralentit le jeu)"
             }
 
             RowLayout {

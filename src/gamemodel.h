@@ -30,6 +30,7 @@ struct WineGame {
     bool vibration = false;  // les vibrations demandées par le jeu font vibrer le téléphone (avec la manette à l'écran)
     int motionMode = 0;      // 0 aucun, 1 gyroscope → stick droit, 2 inclinaison → stick gauche (axe X)
     double motionSensitivity = 1.0;
+    bool fexStats = false;   // statistiques internes de FEX (FEX_PROFILESTATS), seulement utiles à MangoHud ; coûteuses
     qint64 lastPlayed = 0;
 };
 
@@ -59,6 +60,7 @@ public:
         VibrationRole,
         MotionModeRole,
         MotionSensitivityRole,
+        FexStatsRole,
         LastPlayedRole,
         RunningRole
     };

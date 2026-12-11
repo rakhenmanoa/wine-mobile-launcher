@@ -211,6 +211,7 @@ void GameManager::loadLibrary()
         game.vibration = obj.value(QLatin1String("vibration")).toBool();
         game.motionMode = obj.value(QLatin1String("motionMode")).toInt();
         game.motionSensitivity = obj.value(QLatin1String("motionSensitivity")).toDouble(1.0);
+        game.fexStats = obj.value(QLatin1String("fexStats")).toBool();
         game.lastPlayed = static_cast<qint64>(obj.value(QLatin1String("lastPlayed")).toDouble());
         // Migration du cache v2 : les icônes automatiques extraites avant le
         // passage à la grande variante sont re-extraites au démarrage (une
@@ -338,6 +339,7 @@ void GameManager::saveLibrary()
         obj.insert(QLatin1String("vibration"), game.vibration);
         obj.insert(QLatin1String("motionMode"), game.motionMode);
         obj.insert(QLatin1String("motionSensitivity"), game.motionSensitivity);
+        obj.insert(QLatin1String("fexStats"), game.fexStats);
         obj.insert(QLatin1String("lastPlayed"), double(game.lastPlayed));
         games.append(obj);
     }
@@ -479,7 +481,8 @@ QString GameManager::effectiveWinePrefix(const Runner &runner, const QString &pr
 }
 
 QProcessEnvironment GameManager::runnerEnvironment(const Runner &runner,
-                                                   const QString &prefix) const
+                                                   const QString &prefix,
+                                                   bool fexStats) const
 {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     // Mode verbose : laisser Wine afficher ses canaux err/fixme (diagnostic
@@ -518,9 +521,11 @@ QProcessEnvironment GameManager::runnerEnvironment(const Runner &runner,
     // chaque compilation, chaque verrou de la table de blocs et chaque signal
     // (isb + lecture du compteur), pour des statistiques que seul MangoHud
     // affiche. Mesuré sur Dark Souls III : ~41 fps contre 28-37 avec.
-    // Une valeur déjà définie par l'utilisateur reste prioritaire.
+    // Coupé par défaut ; l'option du jeu (fexStats) le rétablit. Une valeur
+    // déjà définie par l'utilisateur dans l'environnement reste prioritaire.
     if (!env.contains(QStringLiteral("FEX_PROFILESTATS")))
-        env.insert(QStringLiteral("FEX_PROFILESTATS"), QStringLiteral("0"));
+        env.insert(QStringLiteral("FEX_PROFILESTATS"),
+                   fexStats ? QStringLiteral("1") : QStringLiteral("0"));
     return env;
 }
 
@@ -762,7 +767,8 @@ void GameManager::addGame(const QString &name, const QString &exePath, const QSt
                           const QString &protonDir, const QString &iconPath, bool mangohud,
                           bool fullscreen, bool gamepad, bool zink,
                           bool wayland, bool touchMouse, bool fsr, int maxHeight,
-                          bool vibration, int motionMode, double motionSensitivity)
+                          bool vibration, int motionMode, double motionSensitivity,
+                          bool fexStats)
 {
     WineGame game;
     game.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -784,6 +790,7 @@ void GameManager::addGame(const QString &name, const QString &exePath, const QSt
     game.vibration = vibration;
     game.motionMode = qBound(0, motionMode, 2);
     game.motionSensitivity = qBound(0.25, motionSensitivity, 4.0);
+    game.fexStats = fexStats;
     // Icône automatique : si l'utilisateur n'a pas choisi d'image, tenter
     // l'extraction depuis l'exécutable (sans effet hors .exe / hors icoutils).
     if (game.iconPath.isEmpty()) {
@@ -808,7 +815,8 @@ void GameManager::updateGame(int row, const QString &name, const QString &exePat
                              const QString &wineBinary, const QString &protonDir,
                              const QString &iconPath, bool mangohud, bool fullscreen,
                              bool gamepad, bool zink, bool wayland, bool touchMouse, bool fsr, int maxHeight,
-                             bool vibration, int motionMode, double motionSensitivity)
+                             bool vibration, int motionMode, double motionSensitivity,
+                             bool fexStats)
 {
     if (row < 0 || row >= m_model->rowCount())
         return;
@@ -832,6 +840,7 @@ void GameManager::updateGame(int row, const QString &name, const QString &exePat
     game.vibration = vibration;
     game.motionMode = qBound(0, motionMode, 2);
     game.motionSensitivity = qBound(0.25, motionSensitivity, 4.0);
+    game.fexStats = fexStats;
     // Icône automatique : extraction si aucune icône n'est définie, ou
     // re-extraction quand l'exécutable a changé et que l'icône actuelle est
     // celle du cache automatique — une image choisie manuellement reste.
@@ -915,7 +924,7 @@ void GameManager::launchGame(int row)
     int waylandRotation = 0;
     auto *proc = new QProcess(this);
     {
-        QProcessEnvironment gameEnv = runnerEnvironment(runner, prefix);
+        QProcessEnvironment gameEnv = runnerEnvironment(runner, prefix, game.fexStats);
         if (game.zink) {
             // OpenGL (wined3d) traduit en Vulkan par Mesa Zink
             gameEnv.insert(QStringLiteral("MESA_LOADER_DRIVER_OVERRIDE"), QStringLiteral("zink"));
