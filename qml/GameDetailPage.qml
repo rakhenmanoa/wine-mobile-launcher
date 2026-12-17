@@ -32,11 +32,11 @@ Kirigami.ScrollablePage {
         function onGameLaunched(row, success, message) {
             if (row !== root.gameIndex)
                 return
-            if (!success && message !== "") {
+            if (!success) {
                 launchMsg.type = Kirigami.MessageType.Error
-                launchMsg.text = message
+                launchMsg.text = message !== "" ? message : "Lancement impossible."
                 launchMsg.visible = true
-            } else if (success) {
+            } else {
                 launchMsg.visible = false
             }
         }

@@ -28,7 +28,7 @@ PhoneFeatures::PhoneFeatures(VirtualGamepad *pad, int rotation, bool vibration, 
     , m_pad(pad)
     , m_rotation(rotation)
     , m_vibration(vibration)
-    , m_motionMode(motionMode)
+    , m_motionMode(std::clamp(motionMode, 0, 2))
     , m_sensitivity(std::clamp(sensitivity, 0.25, 4.0))
 {
 }

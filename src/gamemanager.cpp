@@ -6,6 +6,7 @@
 
 #include <QDBusConnection>
 #include <QDBusInterface>
+#include <QDBusMessage>
 #include <QDBusReply>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -29,13 +30,14 @@
 #include <QStringList>
 #include <QSysInfo>
 #include <QTemporaryDir>
+#include <QTemporaryFile>
 #include <QTimer>
 #include <QUuid>
 #include <memory>
 
 static bool wrapInSway(const QString &program, const QStringList &args,
-                       const QString &swayBinary, QString &outProgram,
-                       QStringList &outArgs, QString &error);
+                       const QString &swayBinary, const QString &tag,
+                       QString &outProgram, QStringList &outArgs, QString &error);
 
 namespace {
 // Empêche la mise en veille et l'extinction de l'écran tant qu'un jeu tourne :
@@ -349,6 +351,95 @@ QString shellQuote(const QString &value)
     return QLatin1Char('\'') + out + QLatin1Char('\'');
 }
 
+// Découpe une ligne d'arguments en respectant les guillemets simples/doubles
+// et les échappements par antislash (les espaces dans « ... » restent inclus).
+QStringList splitArguments(const QString &line)
+{
+    QStringList out;
+    QString current;
+    bool inSingle = false;
+    bool inDouble = false;
+    bool escaped = false;
+    bool hasToken = false;
+    for (const QChar ch : line) {
+        if (escaped) {
+            current += ch;
+            escaped = false;
+            hasToken = true;
+            continue;
+        }
+        if (ch == QLatin1Char('\\') && !inSingle) {
+            escaped = true;
+            hasToken = true;
+            continue;
+        }
+        if (ch == QLatin1Char('\'') && !inDouble) {
+            inSingle = !inSingle;
+            hasToken = true;
+            continue;
+        }
+        if (ch == QLatin1Char('"') && !inSingle) {
+            inDouble = !inDouble;
+            hasToken = true;
+            continue;
+        }
+        if (ch.isSpace() && !inSingle && !inDouble) {
+            if (hasToken) {
+                out << current;
+                current.clear();
+                hasToken = false;
+            }
+            continue;
+        }
+        current += ch;
+        hasToken = true;
+    }
+    if (hasToken)
+        out << current;
+    return out;
+}
+
+// Vrai si le nom d'un montage gvfs/kio contient « key=value » (valeur exacte).
+bool mountNameParamEquals(const QString &name, const QString &key, const QString &value)
+{
+    const QString needle = key + QLatin1Char('=');
+    int from = 0;
+    while (true) {
+        const int idx = name.indexOf(needle, from, Qt::CaseInsensitive);
+        if (idx < 0)
+            return false;
+        const int start = idx + needle.size();
+        int end = name.indexOf(QLatin1Char(','), start);
+        if (end < 0)
+            end = name.size();
+        if (name.mid(start, end - start).compare(value, Qt::CaseInsensitive) == 0)
+            return true;
+        from = idx + needle.size();
+    }
+}
+
+bool mountNameHasParam(const QString &name, const QString &key)
+{
+    return name.contains(key + QLatin1Char('='), Qt::CaseInsensitive);
+}
+
+// Hôte présent comme jeton (évite que « pc » corresponde à « pc2 »).
+bool mountNameContainsHostToken(const QString &name, const QString &host)
+{
+    int from = 0;
+    while (true) {
+        const int idx = name.indexOf(host, from, Qt::CaseInsensitive);
+        if (idx < 0)
+            return false;
+        const bool leftOk = idx == 0 || !name.at(idx - 1).isLetterOrNumber();
+        const int end = idx + host.size();
+        const bool rightOk = end >= name.size() || !name.at(end).isLetterOrNumber();
+        if (leftOk && rightOk)
+            return true;
+        from = idx + 1;
+    }
+}
+
 } // namespace
 
 GameManager::GameManager(QObject *parent)
@@ -445,9 +536,18 @@ void GameManager::loadLibrary()
         appendLog(QStringLiteral("Impossible de lire la bibliothèque : ") + file.errorString());
         return;
     }
-    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        const QString backup = libraryFile() + QStringLiteral(".corrupt");
+        QFile::remove(backup);
+        QFile::copy(libraryFile(), backup);
+        appendLog(QStringLiteral("Bibliothèque illisible (") + parseError.errorString()
+                  + QStringLiteral(") : sauvegarde dans ") + backup);
+        return;
+    }
     const QJsonArray games = doc.object().value(QLatin1String("games")).toArray();
-    bool migrated = false;
+    QStringList migrateIcons;
     for (const QJsonValue &value : games) {
         const QJsonObject obj = value.toObject();
         WineGame game;
@@ -480,23 +580,15 @@ void GameManager::loadLibrary()
         game.networkType = obj.value(QLatin1String("networkType")).toString();
         game.lastPlayed = static_cast<qint64>(obj.value(QLatin1String("lastPlayed")).toDouble());
         // Migration du cache v2 : les icônes automatiques extraites avant le
-        // passage à la grande variante sont re-extraites au démarrage (une
-        // seule fois, puis la bibliothèque est réenregistrée).
+        // passage à la grande variante sont re-extraites en arrière-plan après
+        // le chargement (sans bloquer le démarrage).
         if (isAutoIconPath(game.iconPath)
-            && !game.iconPath.startsWith(iconCacheDir() + QLatin1Char('/'))) {
-            const QString oldPath = game.iconPath;
-            QString iconError;
-            const QString icon = extractExeIcon(game, &iconError);
-            if (!icon.isEmpty()) {
-                game.iconPath = icon;
-                QFile::remove(oldPath);
-                migrated = true;
-            }
-        }
+            && !game.iconPath.startsWith(iconCacheDir() + QLatin1Char('/')))
+            migrateIcons << game.id;
         m_model->addGame(game);
     }
-    if (migrated)
-        saveLibrary();
+    for (const QString &id : migrateIcons)
+        queueIconExtraction(id);
 }
 
 // Suit les jeux lancés avec la manette à l'écran : le processus overlay tourne
@@ -510,20 +602,36 @@ void GameManager::setGamepadGame(const QString &gameId, bool active, int rotatio
     else
         m_gamepadGames.remove(gameId);
 
-    if (active && !m_overlayProcess) {
-        m_overlayProcess = new QProcess(this);
-        m_overlayProcess->setProcessChannelMode(QProcess::MergedChannels);
+    if (active) {
+        // Un seul processus overlay : si un jeu avec des réglages différents
+        // démarre (ou si l'overlay tournait déjà), on le remplace proprement.
+        if (m_overlayProcess) {
+            QProcess *old = m_overlayProcess;
+            m_overlayProcess = nullptr;
+            old->setProperty("wml_replace", true);
+            old->terminate();
+        }
+        auto *proc = new QProcess(this);
+        m_overlayProcess = proc;
+        proc->setProperty("wml_replace", false);
+        proc->setProcessChannelMode(QProcess::MergedChannels);
         // ce que dit le processus (capteurs et vibreur trouvés, erreurs) va au journal
         auto overlayOutput = std::make_shared<QString>();
-        connect(m_overlayProcess, &QProcess::readyRead, this, [this, overlayOutput]() {
-            const QString text = QString::fromLocal8Bit(m_overlayProcess->readAll());
+        connect(proc, &QProcess::readyRead, this, [this, proc, overlayOutput]() {
+            const QString text = QString::fromLocal8Bit(proc->readAll());
             *overlayOutput += text;
             for (const QString &line : text.split(QLatin1Char('\n'), Qt::SkipEmptyParts))
                 appendLog(line.trimmed());
         });
-        connect(m_overlayProcess, &QProcess::finished, this,
-                [this, overlayOutput](int code, QProcess::ExitStatus) {
-            const QString output = (*overlayOutput + QString::fromLocal8Bit(m_overlayProcess->readAll())).trimmed();
+        connect(proc, &QProcess::finished, this,
+                [this, proc, overlayOutput](int code, QProcess::ExitStatus) {
+            const QString output = (*overlayOutput + QString::fromLocal8Bit(proc->readAll())).trimmed();
+            const bool replaced = proc->property("wml_replace").toBool();
+            proc->deleteLater();
+            if (m_overlayProcess == proc)
+                m_overlayProcess = nullptr;
+            if (replaced)
+                return;
             if (code != 0 && !m_gamepadGames.isEmpty()) {
                 const QString msg = output.isEmpty()
                     ? QStringLiteral("Manette à l'écran : le processus s'est arrêté (code %1).").arg(code)
@@ -531,8 +639,25 @@ void GameManager::setGamepadGame(const QString &gameId, bool active, int rotatio
                 appendLog(msg);
                 Q_EMIT gamepadUnavailable(msg);
             }
-            m_overlayProcess->deleteLater();
-            m_overlayProcess = nullptr;
+            if (!m_gamepadGames.isEmpty()) {
+                m_gamepadGames.clear();
+                Q_EMIT gamepadActiveChanged();
+            }
+        });
+        connect(proc, &QProcess::errorOccurred, this,
+                [this, proc, overlayOutput](QProcess::ProcessError error) {
+            if (error != QProcess::FailedToStart)
+                return;
+            proc->deleteLater();
+            if (m_overlayProcess == proc)
+                m_overlayProcess = nullptr;
+            const QString msg = QStringLiteral("Manette à l'écran : impossible de démarrer l'overlay.");
+            appendLog(msg);
+            Q_EMIT gamepadUnavailable(msg);
+            if (!m_gamepadGames.isEmpty()) {
+                m_gamepadGames.clear();
+                Q_EMIT gamepadActiveChanged();
+            }
         });
         QStringList overlayArgs{QStringLiteral("--gamepad-overlay"), QString::number(rotation)};
         if (vibration)
@@ -544,8 +669,8 @@ void GameManager::setGamepadGame(const QString &gameId, bool active, int rotatio
             overlayArgs << QStringLiteral("--edit");
             setGamepadEditOnLaunch(false);
         }
-        m_overlayProcess->start(QCoreApplication::applicationFilePath(), overlayArgs);
-    } else if (!active && m_gamepadGames.isEmpty() && m_overlayProcess) {
+        proc->start(QCoreApplication::applicationFilePath(), overlayArgs);
+    } else if (m_gamepadGames.isEmpty() && m_overlayProcess) {
         m_gamepadGames.clear();
         m_overlayProcess->terminate();
     }
@@ -564,6 +689,13 @@ void GameManager::editGamepadLayout()
     m_editProcess = new QProcess(this);
     m_editProcess->setProcessChannelMode(QProcess::MergedChannels);
     connect(m_editProcess, &QProcess::finished, this, [this](int, QProcess::ExitStatus) {
+        m_editProcess->deleteLater();
+        m_editProcess = nullptr;
+    });
+    connect(m_editProcess, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart || !m_editProcess)
+            return;
+        appendLog(QStringLiteral("Éditeur de manette : impossible de démarrer l'overlay."));
         m_editProcess->deleteLater();
         m_editProcess = nullptr;
     });
@@ -1241,7 +1373,7 @@ void GameManager::launchGame(int row)
     }
 
     QStringList payload{resolvedExe};
-    const QStringList extra = game.args.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    const QStringList extra = splitArguments(game.args);
     if (!extra.isEmpty())
         payload += extra;
 
@@ -1300,7 +1432,8 @@ void GameManager::launchGame(int row)
         QString swayError;
         QString swayProgram;
         QStringList swayArguments;
-        if (wrapInSway(proc->program(), arguments, swayBinary, swayProgram, swayArguments, swayError)) {
+        if (wrapInSway(proc->program(), arguments, swayBinary, game.id,
+                       swayProgram, swayArguments, swayError)) {
             proc->setProgram(swayProgram);
             arguments = swayArguments;
             swayWrapped = true;
@@ -1330,25 +1463,37 @@ void GameManager::launchGame(int row)
     if (inhibit->hasScreen || inhibit->hasPower)
         appendLog(QStringLiteral("Veille et extinction d'écran suspendues pendant le jeu."));
 
+    auto launchNotified = std::make_shared<bool>(false);
     connect(proc, &QProcess::readyReadStandardOutput, this, [this, game, proc]() {
         appendProcessOutput(game.name, QString::fromLocal8Bit(proc->readAllStandardOutput()));
     });
     connect(proc, &QProcess::readyReadStandardError, this, [this, game, proc]() {
         appendProcessOutput(game.name, QString::fromLocal8Bit(proc->readAllStandardError()));
     });
+    connect(proc, &QProcess::started, this, [this, row, launchNotified]() {
+        if (*launchNotified)
+            return;
+        *launchNotified = true;
+        Q_EMIT gameLaunched(row, true, {});
+    });
     connect(proc, &QProcess::errorOccurred, this,
-            [this, game, inhibit](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) {
-            releaseIdleInhibit(*inhibit);
-            appendLog(QStringLiteral("Impossible de démarrer « ") + game.name
-                      + QStringLiteral(" » : binaire Wine/Proton invalide ?"));
-            m_processes.remove(game.id);
-            m_model->setRunning(game.id, false);
-            setGamepadGame(game.id, false);
-        }
+            [this, row, game, proc, inhibit, launchNotified](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        const bool wasStarted = *launchNotified;
+        *launchNotified = true;
+        releaseIdleInhibit(*inhibit);
+        appendLog(QStringLiteral("Impossible de démarrer « ") + game.name
+                  + QStringLiteral(" » : binaire Wine/Proton invalide ?"));
+        m_processes.remove(game.id);
+        m_model->setRunning(game.id, false);
+        setGamepadGame(game.id, false);
+        proc->deleteLater();
+        if (!wasStarted)
+            Q_EMIT gameLaunched(row, false, QStringLiteral("Impossible de démarrer le jeu."));
     });
     connect(proc, &QProcess::finished, this,
-            [this, game, swayWrapped, inhibit](int exitCode, QProcess::ExitStatus status) {
+            [this, game, swayWrapped, inhibit, proc](int exitCode, QProcess::ExitStatus status) {
         releaseIdleInhibit(*inhibit);
         m_processes.remove(game.id);
         m_model->setRunning(game.id, false);
@@ -1362,6 +1507,7 @@ void GameManager::launchGame(int row)
             : QStringLiteral("code %1").arg(exitCode);
         appendLog(QStringLiteral("« ") + game.name + QStringLiteral(" » terminé (") + detail
                   + QStringLiteral(")."));
+        proc->deleteLater();
     });
 
     WineGame updated = game;
@@ -1379,7 +1525,7 @@ void GameManager::launchGame(int row)
     if (game.fullscreen) {
         ensureFullscreenWindowRules(false);
         const QString marker = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-                               + QStringLiteral("/wml-game-ready");
+                               + QStringLiteral("/wml-game-ready-") + game.id;
         QFile::remove(marker);
         auto *timer = new QTimer(proc);
         timer->setInterval(500);
@@ -1399,7 +1545,6 @@ void GameManager::launchGame(int row)
         timer->start();
     }
     proc->start();
-    Q_EMIT gameLaunched(row, true, {});
 }
 
 // Enveloppe la commande du jeu dans un sway imbriqué dont la sortie est
@@ -1409,9 +1554,13 @@ void GameManager::launchGame(int row)
 // Xwayland, sans bordures, toute fenêtre en plein écran. sway se connecte à
 // la session Wayland courante (backend Wayland de wlroots).
 static bool wrapInSway(const QString &program, const QStringList &args,
-                       const QString &swayBinary, QString &outProgram,
-                       QStringList &outArgs, QString &error)
+                       const QString &swayBinary, const QString &tag,
+                       QString &outProgram, QStringList &outArgs, QString &error)
 {
+    if (QStandardPaths::findExecutable(QStringLiteral("swaymsg")).isEmpty()) {
+        error = QStringLiteral("swaymsg introuvable (paquet sway) — lancement sans rotation.");
+        return false;
+    }
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (dir.isEmpty() || !QDir().mkpath(dir)) {
         error = QStringLiteral("dossier de données inaccessible");
@@ -1422,8 +1571,9 @@ static bool wrapInSway(const QString &program, const QStringList &args,
         q.replace(QStringLiteral("'"), QStringLiteral("'\\''"));
         return QStringLiteral("'") + q + QStringLiteral("'");
     };
-
-    const QString scriptPath = dir + QStringLiteral("/wml-sway-run.sh");
+    const QString safeTag = tag.isEmpty() ? QStringLiteral("default")
+                                          : QString(tag).replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")), QStringLiteral("_"));
+    const QString scriptPath = dir + QStringLiteral("/wml-sway-run-") + safeTag + QStringLiteral(".sh");
     QFile script(scriptPath);
     if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         error = QStringLiteral("impossible d'écrire ") + scriptPath;
@@ -1464,7 +1614,7 @@ static bool wrapInSway(const QString &program, const QStringList &args,
         "    sleep 1\n"
         "done\n"
         "swaymsg exit >/dev/null 2>&1\n")
-                .arg(quote(dir + QStringLiteral("/wml-game-ready")));
+                .arg(quote(dir + QStringLiteral("/wml-game-ready-") + safeTag));
     script.write(body.toUtf8());
     script.close();
     script.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner
@@ -1474,7 +1624,7 @@ static bool wrapInSway(const QString &program, const QStringList &args,
     const QString transform = direction == QLatin1String("left") ? QStringLiteral("270")
                             : direction == QLatin1String("inverted") ? QStringLiteral("180")
                             : QStringLiteral("90");
-    const QString confPath = dir + QStringLiteral("/wml-sway.conf");
+    const QString confPath = dir + QStringLiteral("/wml-sway-") + safeTag + QStringLiteral(".conf");
     QFile conf(confPath);
     if (!conf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         error = QStringLiteral("impossible d'écrire ") + confPath;
@@ -1485,7 +1635,7 @@ static bool wrapInSway(const QString &program, const QStringList &args,
                               "output * scale 1\n"
                               "output * transform %1\n"
                               "for_window [shell=\".*\"] fullscreen enable\n"
-                              "exec %2\n").arg(transform, scriptPath).toUtf8());
+                              "exec %2\n").arg(transform, quote(scriptPath)).toUtf8());
     conf.close();
 
     outProgram = swayBinary;
@@ -1525,26 +1675,18 @@ void GameManager::applyFullscreenScript()
              "}\n");
     js.close();
 
-    const auto call = [&](const QStringList &args) {
-        QProcess p;
-        p.start(qdbus, args);
-        if (!p.waitForStarted(3000) || !p.waitForFinished(5000))
-            return QString();
-        return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-    };
+    // Appels qdbus exécutés en arrière-plan : l'interface ne se fige pas.
+    const QString q = shellQuote(qdbus);
     const QString name = QStringLiteral("wml-fullscreen");
-    call({QStringLiteral("org.kde.KWin"), QStringLiteral("/Scripting"),
-          QStringLiteral("org.kde.kwin.Scripting.unloadScript"), name});
-    const QString id = call({QStringLiteral("org.kde.KWin"), QStringLiteral("/Scripting"),
-                             QStringLiteral("org.kde.kwin.Scripting.loadScript"), path, name});
-    if (id.isEmpty() || id == QLatin1String("-1")) {
-        appendLog(QStringLiteral("Plein écran : KWin a refusé le script."));
-        return;
-    }
-    call({QStringLiteral("org.kde.KWin"), QStringLiteral("/Scripting/Script") + id,
-          QStringLiteral("org.kde.kwin.Script.run")});
-    call({QStringLiteral("org.kde.KWin"), QStringLiteral("/Scripting"),
-          QStringLiteral("org.kde.kwin.Scripting.unloadScript"), name});
+    const QString script = q + QStringLiteral(" org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript ") + name
+        + QStringLiteral(" >/dev/null 2>&1\n")
+        + QStringLiteral("id=(") + q + QStringLiteral(" org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript ")
+        + shellQuote(path) + QLatin1Char(' ') + name + QStringLiteral(")\n")
+        + QStringLiteral("if [ -n \"$id\" ] && [ \"$id\" != \"-1\" ]; then\n")
+        + QStringLiteral("  ") + q + QStringLiteral(" org.kde.KWin \"/Scripting/Script$id\" org.kde.kwin.Script.run\n")
+        + QStringLiteral("  ") + q + QStringLiteral(" org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript ")
+        + name + QStringLiteral("\nfi\n");
+    QProcess::startDetached(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script});
     appendLog(QStringLiteral("Plein écran : demandé à KWin (script)."));
 }
 
@@ -1566,17 +1708,6 @@ void GameManager::ensureFullscreenWindowRules(bool enable)
                   + QStringLiteral("règle KWin non installée, passez la fenêtre en plein écran à la main."));
         return;
     }
-    const auto run = [](const QString &program, const QStringList &args) {
-        QProcess p;
-        p.start(program, args);
-        if (!p.waitForStarted(3000) || !p.waitForFinished(5000))
-            return QString();
-        return QString::fromUtf8(p.readAllStandardOutput()).trimmed();
-    };
-    const auto write = [&](const QString &group, const QString &key, const QString &value) {
-        run(writer, {QStringLiteral("--file"), QStringLiteral("kwinrulesrc"),
-                     QStringLiteral("--group"), group, QStringLiteral("--key"), key, value});
-    };
 
     struct Rule { QString id, description, key, value; };
     const QList<Rule> rules = {
@@ -1595,48 +1726,54 @@ void GameManager::ensureFullscreenWindowRules(bool enable)
          QStringLiteral("title"), QStringLiteral("wml")},
     };
 
-    // KWin récent liste ses règles dans « Order » (clé écrite par les
-    // Paramètres système) ; « rules » et « count » sont les anciennes clés.
-    // Les règles qui ne figurent pas dans « Order » sont ignorées : on tient
-    // donc les trois à jour, en conservant les règles existantes de l'utilisateur.
-    const auto readList = [&](const QString &key) {
-        return run(reader, {QStringLiteral("--file"), QStringLiteral("kwinrulesrc"),
-                            QStringLiteral("--group"), QStringLiteral("General"),
-                            QStringLiteral("--key"), key})
-            .split(QLatin1Char(','), Qt::SkipEmptyParts);
-    };
-    const QStringList orderIds = readList(QStringLiteral("Order"));
-    QStringList ids = orderIds;
-    for (const QString &old : readList(QStringLiteral("rules"))) {
-        if (!ids.contains(old))
-            ids << old;
-    }
+    // Un seul script shell (au lieu de ~15 processus bloquants successifs) :
+    // lecture des règles existantes, ajout/mise à jour des nôtres, conservation
+    // de l'ordre de l'utilisateur. KWin relit ensuite ses règles via D-Bus.
+    QStringList writeLines;
     for (const Rule &r : rules) {
-        if (!ids.contains(r.id))
-            ids << r.id;
-        write(r.id, QStringLiteral("Description"), r.description);
-        write(r.id, r.key, r.value);
-        write(r.id, r.key + QStringLiteral("match"), QStringLiteral("2")); // sous-chaîne
+        writeLines << QStringLiteral("w %1 Description %2").arg(shellQuote(r.id), shellQuote(r.description));
+        writeLines << QStringLiteral("w %1 %2 %3").arg(shellQuote(r.id), shellQuote(r.key), shellQuote(r.value));
+        writeLines << QStringLiteral("w %1 %2 2").arg(shellQuote(r.id), shellQuote(r.key + QStringLiteral("match")));
         if (r.key == QLatin1String("wmclass"))
-            write(r.id, QStringLiteral("wmclasscomplete"), QStringLiteral("false"));
-        write(r.id, QStringLiteral("fullscreen"), QStringLiteral("true"));
-        write(r.id, QStringLiteral("fullscreenrule"),
-              enable ? QStringLiteral("2") : QStringLiteral("1")); // forcer / ne pas toucher
+            writeLines << QStringLiteral("w %1 wmclasscomplete false").arg(shellQuote(r.id));
+        writeLines << QStringLiteral("w %1 fullscreen true").arg(shellQuote(r.id));
+        writeLines << QStringLiteral("w %1 fullscreenrule %2")
+                          .arg(shellQuote(r.id), enable ? QStringLiteral("2") : QStringLiteral("1"));
     }
-    const QString joined = ids.join(QLatin1Char(','));
-    write(QStringLiteral("General"), QStringLiteral("Order"), joined);
-    write(QStringLiteral("General"), QStringLiteral("rules"), joined);
-    write(QStringLiteral("General"), QStringLiteral("count"), QString::number(ids.size()));
+    const QStringList ids = {rules.at(0).id, rules.at(1).id, rules.at(2).id};
+    const QString script = QStringLiteral(
+        "writer=%1; reader=%2\n"
+        "order=$(\"$reader\" --file kwinrulesrc --group General --key Order 2>/dev/null)\n"
+        "oldrules=$(\"$reader\" --file kwinrulesrc --group General --key rules 2>/dev/null)\n"
+        "ids=\"$order\"\n"
+        "add() { case \",$ids,\" in *\",$1,\"*) ;; *) ids=\"${ids:+$ids,}$1\";; esac; }\n"
+        "oldIFS=$IFS; IFS=,; for id in $oldrules; do [ -n \"$id\" ] && add \"$id\"; done; IFS=$oldIFS\n"
+        "add %3; add %4; add %5\n"
+        "w() { \"$writer\" --file kwinrulesrc --group \"$1\" --key \"$2\" \"$3\"; }\n"
+        "%6\n"
+        "w General Order \"$ids\"\n"
+        "w General rules \"$ids\"\n"
+        "count=0; oldIFS=$IFS; IFS=,; for id in $ids; do [ -n \"$id\" ] && count=$((count+1)); done; IFS=$oldIFS\n"
+        "w General count \"$count\"\n")
+        .arg(shellQuote(writer), shellQuote(reader), shellQuote(ids.at(0)), shellQuote(ids.at(1)),
+             shellQuote(ids.at(2)), writeLines.join(QLatin1Char('\n')));
 
-    // KWin relit ses règles.
-    const QString dbusSend = QStandardPaths::findExecutable(QStringLiteral("dbus-send"));
-    if (dbusSend.isEmpty()) {
-        appendLog(QStringLiteral("Plein écran : dbus-send introuvable — règle KWin écrite, ")
-                  + QStringLiteral("mais KWin ne l'a pas rechargée (déconnexion/reconnexion nécessaire)."));
+    QProcess proc;
+    proc.start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), script});
+    if (!proc.waitForStarted(1000) || !proc.waitForFinished(2500)) {
+        if (proc.state() != QProcess::NotRunning) {
+            proc.kill();
+            proc.waitForFinished(200);
+        }
+        appendLog(QStringLiteral("Plein écran : écriture des règles KWin trop lente ou impossible."));
         return;
     }
-    run(dbusSend, {QStringLiteral("--session"), QStringLiteral("--dest=org.kde.KWin"),
-                   QStringLiteral("/KWin"), QStringLiteral("org.kde.KWin.reconfigure")});
+
+    // KWin relit ses règles (sans attendre la réponse).
+    const QDBusMessage msg = QDBusMessage::createMethodCall(
+        QStringLiteral("org.kde.KWin"), QStringLiteral("/KWin"),
+        QStringLiteral("org.kde.KWin"), QStringLiteral("reconfigure"));
+    QDBusConnection::sessionBus().asyncCall(msg);
     if (enable)
         appendLog(QStringLiteral("Plein écran : règle de fenêtre KWin activée (jeu affiché)."));
 }
@@ -1651,8 +1788,9 @@ void GameManager::stopForGame(const WineGame &game)
         return;
     }
 
-    const QString prefix = game.prefixPath.isEmpty() ? defaultPrefixFor(game.name)
-                                                     : game.prefixPath;
+    const QString prefix = game.prefixPath.trimmed().isEmpty()
+        ? defaultPrefixFor(game.name)
+        : resolveNetworkPath(game.prefixPath);
     auto *proc = new QProcess(this);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.insert(QStringLiteral("WINEPREFIX"), effectiveWinePrefix(runner, prefix));
@@ -1711,16 +1849,23 @@ int GameManager::findGameRow(const QString &gameId) const
 
 // Extraction d'icône asynchrone : wrestool tourne dans un QProcess, puis l'ICO
 // est décodé et enregistré dans le cache ; le jeu est mis à jour par son id.
+// Aucun appel bloquant (gio/réseau) : seuls les chemins locaux déjà accessibles
+// (y compris /mnt/rp_localN monté) sont traités ici.
 void GameManager::queueIconExtraction(const QString &gameId, bool force)
 {
     const int row = findGameRow(gameId);
     if (row < 0)
         return;
     const WineGame game = m_model->gameAt(row);
-    const QString exe = resolveNetworkPath(game.exePath);
-    if (exe.isEmpty() || !exe.endsWith(QLatin1String(".exe"), Qt::CaseInsensitive))
+    const QString exePath = game.exePath.trimmed();
+    if (exePath.isEmpty() || !exePath.endsWith(QLatin1String(".exe"), Qt::CaseInsensitive))
         return;
-    const QFileInfo exeInfo(exe);
+    if (exePath.contains(QLatin1String("://")) || exePath.startsWith(QLatin1String("\\\\"))) {
+        appendLog(QStringLiteral("Pas d'icône pour « ") + game.name
+                  + QStringLiteral(" » (chemin réseau non monté)."));
+        return;
+    }
+    const QFileInfo exeInfo(exePath);
     if (!exeInfo.isFile()) {
         appendLog(QStringLiteral("Pas d'icône pour « ") + game.name
                   + QStringLiteral(" » (exécutable introuvable)."));
@@ -1732,6 +1877,12 @@ void GameManager::queueIconExtraction(const QString &gameId, bool force)
                   + QStringLiteral(" » (wrestool introuvable, paquet icoutils)."));
         return;
     }
+    // Une seule extraction à la fois par jeu : la précédente est annulée.
+    if (QProcess *old = m_iconProcesses.value(gameId)) {
+        if (old->state() != QProcess::NotRunning)
+            old->kill();
+    }
+    const quint64 token = ++m_iconTokens[gameId];
     auto tempDir = std::make_shared<QTemporaryDir>();
     if (!tempDir->isValid()) {
         appendLog(QStringLiteral("Pas d'icône pour « ") + game.name
@@ -1739,18 +1890,25 @@ void GameManager::queueIconExtraction(const QString &gameId, bool force)
         return;
     }
     auto *proc = new QProcess(this);
+    m_iconProcesses.insert(gameId, proc);
     proc->setProgram(wrestool);
     proc->setArguments({QStringLiteral("-x"), QStringLiteral("--type=14"),
                         QStringLiteral("--output"), tempDir->path(),
                         exeInfo.absoluteFilePath()});
     connect(proc, &QProcess::finished, this,
-            [this, proc, tempDir, gameId, force](int, QProcess::ExitStatus status) {
+            [this, proc, tempDir, gameId, force, token, exePath](int exitCode, QProcess::ExitStatus status) {
                 proc->deleteLater();
+                if (m_iconProcesses.value(gameId) == proc)
+                    m_iconProcesses.remove(gameId);
+                if (m_iconTokens.value(gameId) != token)
+                    return;
                 const int r = findGameRow(gameId);
                 if (r < 0)
                     return;
                 WineGame g = m_model->gameAt(r);
                 if (!force && !(g.iconPath.isEmpty() || isAutoIconPath(g.iconPath)))
+                    return;
+                if (g.exePath.trimmed() != exePath)
                     return;
                 const QFileInfoList entries =
                     QDir(tempDir->path()).entryInfoList({QStringLiteral("*.ico*")}, QDir::Files);
@@ -1759,8 +1917,11 @@ void GameManager::queueIconExtraction(const QString &gameId, bool force)
                     if (best.filePath().isEmpty() || entry.size() > best.size())
                         best = entry;
                 }
-                if (status != QProcess::NormalExit || !best.isFile())
+                if (status != QProcess::NormalExit || exitCode != 0 || !best.isFile()) {
+                    appendLog(QStringLiteral("Pas d'icône pour « ") + g.name
+                              + QStringLiteral(" » (aucune ressource d'icône extraite)."));
                     return;
+                }
                 QImageReader reader(best.absoluteFilePath());
                 QImage image;
                 const int frames = reader.imageCount();
@@ -1779,27 +1940,41 @@ void GameManager::queueIconExtraction(const QString &gameId, bool force)
                 } else {
                     image = reader.read();
                 }
-                if (image.isNull())
+                if (image.isNull()) {
+                    appendLog(QStringLiteral("Pas d'icône pour « ") + g.name
+                              + QStringLiteral(" » (icône illisible)."));
                     return;
+                }
                 if (image.width() > 256 || image.height() > 256)
                     image = image.scaled(256, 256, Qt::KeepAspectRatio, Qt::SmoothTransformation);
                 const QString cache = iconCacheDir();
-                if (!QDir().mkpath(cache))
+                if (!QDir().mkpath(cache)) {
+                    appendLog(QStringLiteral("Pas d'icône pour « ") + g.name
+                              + QStringLiteral(" » (cache d'icônes inaccessible)."));
                     return;
+                }
                 const QString pngPath = cache + QLatin1Char('/') + g.id + QStringLiteral(".png");
-                if (!image.save(pngPath, "PNG"))
+                if (!image.save(pngPath, "PNG")) {
+                    appendLog(QStringLiteral("Pas d'icône pour « ") + g.name
+                              + QStringLiteral(" » (écriture du cache impossible)."));
                     return;
+                }
+                const QString oldIcon = g.iconPath;
                 g.iconPath = pngPath;
                 m_model->updateGame(r, g);
+                if (isAutoIconPath(oldIcon) && oldIcon != pngPath)
+                    QFile::remove(oldIcon);
                 saveLibrary();
                 appendLog(QStringLiteral("Icône extraite de l'exécutable pour « ")
                           + g.name + QStringLiteral(" »."));
             });
     connect(proc, &QProcess::errorOccurred, this,
-            [this, proc, gameId, force](QProcess::ProcessError error) {
+            [this, proc, gameId](QProcess::ProcessError error) {
                 if (error != QProcess::FailedToStart)
                     return;
                 proc->deleteLater();
+                if (m_iconProcesses.value(gameId) == proc)
+                    m_iconProcesses.remove(gameId);
                 const int r = findGameRow(gameId);
                 if (r >= 0)
                     appendLog(QStringLiteral("Pas d'icône pour « ")
@@ -1838,7 +2013,8 @@ void GameManager::createPrefix(const QString &prefixPath)
         runner, {QStringLiteral("wineboot"), QStringLiteral("-i")}, bootArgs));
     proc->setArguments(bootArgs);
     connect(proc, &QProcess::finished, this,
-            [this, path](int exitCode, QProcess::ExitStatus status) {
+            [this, proc, path](int exitCode, QProcess::ExitStatus status) {
+                proc->deleteLater();
                 const bool ok = (status == QProcess::NormalExit && exitCode == 0);
                 if (ok)
                     appendLog(QStringLiteral("Préfixe créé : ") + path);
@@ -1850,10 +2026,13 @@ void GameManager::createPrefix(const QString &prefixPath)
                                                  : QStringLiteral("Échec de création (code %1).")
                                                        .arg(exitCode));
             });
-    connect(proc, &QProcess::errorOccurred, this, [this, path](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart)
-            Q_EMIT prefixCreationFinished(path, false,
-                                          QStringLiteral("Impossible de lancer wineboot."));
+    connect(proc, &QProcess::errorOccurred, this, [this, proc, path](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart)
+            return;
+        proc->deleteLater();
+        appendLog(QStringLiteral("Impossible de lancer wineboot pour ") + path);
+        Q_EMIT prefixCreationFinished(path, false,
+                                      QStringLiteral("Impossible de lancer wineboot."));
     });
     appendLog(QStringLiteral("Création du préfixe « ") + path
               + QStringLiteral(" » (wineboot -i)…"));
@@ -1931,14 +2110,25 @@ bool GameManager::networkPathAvailable(const QString &path) const
                 continue;
             return true;
         } else if (url.scheme().compare(QLatin1String("nfs"), Qt::CaseInsensitive) == 0) {
-            if (source.compare(host + QLatin1Char(':') + url.path(), Qt::CaseInsensitive) != 0)
+            // Source montée : « hôte:/export » ; l'URL contient l'export + le
+            // chemin du fichier. On compare donc l'hôte et un préfixe d'export.
+            const int colon = source.indexOf(QLatin1Char(':'));
+            if (colon <= 0)
                 continue;
-            return true;
+            if (source.left(colon).compare(host, Qt::CaseInsensitive) != 0)
+                continue;
+            QString exportPath = source.mid(colon + 1);
+            while (exportPath.size() > 1 && exportPath.endsWith(QLatin1Char('/')))
+                exportPath.chop(1);
+            const QString urlPath = url.path();
+            if (exportPath == QLatin1String("/") || urlPath == exportPath
+                || urlPath.startsWith(exportPath + QLatin1Char('/')))
+                return true;
         }
     }
 
-    // Montages utilisateur (gvfs, kio-fuse) : vérifier le nom du montage
-    // (server=…, share=…) avant de considérer le partage disponible, sans
+    // Montages utilisateur (gvfs, kio-fuse) : vérifier les paramètres
+    // server=/share= exacts avant de considérer le partage disponible, sans
     // stat réseau bloquant.
     for (const QString &root : networkMountRoots()) {
         QDir rootDir(root);
@@ -1947,12 +2137,20 @@ bool GameManager::networkPathAvailable(const QString &path) const
         const QFileInfoList mounts = rootDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
         for (const QFileInfo &mi : mounts) {
             const QString name = mi.fileName();
-            if (!name.contains(QLatin1String("server=") + host, Qt::CaseInsensitive)
-                && !name.contains(host, Qt::CaseInsensitive))
+            if (mountNameHasParam(name, QStringLiteral("server"))) {
+                if (!mountNameParamEquals(name, QStringLiteral("server"), host))
+                    continue;
+            } else if (!mountNameContainsHostToken(name, host)) {
                 continue;
-            if (isSmb && !share.isEmpty()
-                && !name.contains(QLatin1String("share=") + share, Qt::CaseInsensitive))
-                continue;
+            }
+            if (isSmb && !share.isEmpty()) {
+                if (mountNameHasParam(name, QStringLiteral("share"))) {
+                    if (!mountNameParamEquals(name, QStringLiteral("share"), share))
+                        continue;
+                } else {
+                    continue;
+                }
+            }
             if (mi.exists())
                 return true;
         }
@@ -1992,7 +2190,7 @@ void GameManager::refreshNetworkServers()
         auto *proc = new QProcess(this);
         proc->start(QStringLiteral("avahi-browse"),
                     {QStringLiteral("-t"), QStringLiteral("-r"), service, QStringLiteral("-p")});
-        auto done = [this, proc, state, service]() {
+        auto done = [this, proc, state]() {
             appendAvahiHostsFromOutput(QString::fromLocal8Bit(proc->readAllStandardOutput()), state->hosts);
             proc->deleteLater();
             if (--state->pending == 0) {
@@ -2009,13 +2207,9 @@ void GameManager::refreshNetworkServers()
                 done();
             }
         });
-        QTimer::singleShot(3500, proc, [proc, done]() {
-            if (proc->state() != QProcess::NotRunning) {
+        QTimer::singleShot(3500, proc, [proc]() {
+            if (proc->state() != QProcess::NotRunning)
                 proc->kill();
-                proc->waitForFinished(200);
-            }
-            // « done » est aussi appelé par finished/errorOccurred ; éviter le
-            // double comptage en marquant le processus.
         });
     };
     // Un seul timer par processus pourrait compter deux fois si finished arrive
@@ -2081,7 +2275,6 @@ void GameManager::refreshNetworkShares(const QString &server)
         QVariantList shares;
         QString host;
         int pending = 2;
-        bool nfsDone = false;
     };
     auto state = std::make_shared<State>();
     state->host = host;
@@ -2148,7 +2341,6 @@ void GameManager::refreshNetworkShares(const QString &server)
         proc->start(QStringLiteral("showmount"), {QStringLiteral("-e"), host});
         auto done = [this, proc, state, finish]() {
             appendNfsShowmountOutput(QString::fromLocal8Bit(proc->readAllStandardOutput()), state->shares);
-            state->nfsDone = true;
             proc->deleteLater();
             finish();
         };
@@ -2177,10 +2369,19 @@ bool GameManager::privilegedCommand(const QString &script, QString &program,
     }
     const QString sudo = QStandardPaths::findExecutable(QStringLiteral("sudo"));
     const QString pkexec = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
-    if (!sudo.isEmpty() && QProcess::execute(sudo, {QStringLiteral("-n"), QStringLiteral("true")}) == 0) {
-        program = sudo;
-        arguments = {QStringLiteral("-n"), QStringLiteral("/bin/sh"), QStringLiteral("-c"), script};
-        return true;
+    if (!sudo.isEmpty()) {
+        QProcess probe;
+        probe.start(sudo, {QStringLiteral("-n"), QStringLiteral("true")});
+        if (probe.waitForStarted(500) && probe.waitForFinished(1000)
+            && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
+            program = sudo;
+            arguments = {QStringLiteral("-n"), QStringLiteral("/bin/sh"), QStringLiteral("-c"), script};
+            return true;
+        }
+        if (probe.state() != QProcess::NotRunning) {
+            probe.kill();
+            probe.waitForFinished(200);
+        }
     }
     if (!pkexec.isEmpty()) {
         program = pkexec;
@@ -2224,6 +2425,14 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
                                    QStringLiteral("Partage déjà monté dans %1.").arg(existing));
         return;
     }
+    const QString specKey = spec.toLower();
+    if (m_pendingMountSources.contains(specKey)) {
+        const QString msg = QStringLiteral("Montage déjà en cours pour ce partage.");
+        appendLog(msg);
+        Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+        return;
+    }
+    m_pendingMountSources.insert(specKey);
 
     int index = 0;
     QString mountPoint;
@@ -2232,6 +2441,7 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
     } while (localMountpointUsed(index - 1) || m_pendingMounts.contains(mountPoint));
     m_pendingMounts.insert(mountPoint);
 
+    std::shared_ptr<QTemporaryFile> credFile;
     QString script;
     if (kind == QLatin1String("smb")) {
         QString opts = QStringLiteral("iocharset=utf8,uid=%1,gid=%2")
@@ -2240,7 +2450,37 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
         if (u.isEmpty()) {
             opts = QStringLiteral("guest,") + opts;
         } else {
-            opts = QStringLiteral("username=%1,password=%2,").arg(u, password) + opts;
+            // Les identifiants passent par un fichier temporaire 0600 au lieu
+            // de la ligne de commande (lisible dans ps / /proc).
+            QString cleanUser = u;
+            QString cleanPass = password;
+            cleanUser.remove(QLatin1Char('\n'));
+            cleanUser.remove(QLatin1Char('\r'));
+            cleanPass.remove(QLatin1Char('\n'));
+            cleanPass.remove(QLatin1Char('\r'));
+            credFile = std::make_shared<QTemporaryFile>(QDir::tempPath()
+                                                        + QStringLiteral("/wml-smb-XXXXXX"));
+            if (!credFile->open()) {
+                m_pendingMounts.remove(mountPoint);
+                m_pendingMountSources.remove(specKey);
+                const QString msg = QStringLiteral("Impossible de créer le fichier d'identifiants SMB.");
+                appendLog(msg);
+                Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+                return;
+            }
+            credFile->setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            const QByteArray data = (QStringLiteral("username=") + cleanUser
+                                     + QStringLiteral("\npassword=") + cleanPass
+                                     + QLatin1Char('\n')).toUtf8();
+            if (credFile->write(data) != data.size() || !credFile->flush()) {
+                m_pendingMounts.remove(mountPoint);
+                m_pendingMountSources.remove(specKey);
+                const QString msg = QStringLiteral("Impossible d'écrire le fichier d'identifiants SMB.");
+                appendLog(msg);
+                Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+                return;
+            }
+            opts = QStringLiteral("credentials=%1,").arg(credFile->fileName()) + opts;
         }
         // Deux tentatives de protocole (SMB 3.0 puis 2.1).
         const QString mk = QStringLiteral("mkdir -p %1").arg(shellQuote(mountPoint));
@@ -2264,6 +2504,7 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
     QStringList arguments;
     if (!privilegedCommand(script, program, arguments)) {
         m_pendingMounts.remove(mountPoint);
+        m_pendingMountSources.remove(specKey);
         const QString msg = QStringLiteral("Montage impossible : ni sudo ni pkexec disponible.");
         appendLog(msg);
         Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
@@ -2273,10 +2514,11 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
     auto *proc = new QProcess(this);
     proc->setProcessChannelMode(QProcess::MergedChannels);
     connect(proc, &QProcess::finished, this,
-            [this, proc, host, remote, mountPoint](int exitCode, QProcess::ExitStatus status) {
+            [this, proc, host, remote, mountPoint, specKey, credFile](int exitCode, QProcess::ExitStatus status) {
                 const QString output = QString::fromLocal8Bit(proc->readAll()).trimmed();
                 proc->deleteLater();
                 m_pendingMounts.remove(mountPoint);
+                m_pendingMountSources.remove(specKey);
                 bool ok = (status == QProcess::NormalExit && exitCode == 0);
                 if (ok) {
                     ok = false;
@@ -2301,11 +2543,12 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
                 }
             });
     connect(proc, &QProcess::errorOccurred, this,
-            [this, proc, host, remote, mountPoint](QProcess::ProcessError error) {
+            [this, proc, host, remote, mountPoint, specKey, credFile](QProcess::ProcessError error) {
                 if (error != QProcess::FailedToStart)
                     return;
                 proc->deleteLater();
                 m_pendingMounts.remove(mountPoint);
+                m_pendingMountSources.remove(specKey);
                 const QString msg = QStringLiteral("Impossible de démarrer la commande de montage.");
                 appendLog(msg);
                 Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
@@ -2317,9 +2560,15 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
 void GameManager::unmountNetworkMount(const QString &mountPoint)
 {
     const QString mp = QDir::cleanPath(mountPoint.trimmed());
-    if (!mp.startsWith(QLatin1String("/mnt/rp_local"))) {
+    static const QRegularExpression mountPointRe(QStringLiteral("^/mnt/rp_local\\d+$"));
+    if (!mountPointRe.match(mp).hasMatch()) {
         Q_EMIT networkShareUnmounted(mp, false,
                                      QStringLiteral("Point de montage invalide."));
+        return;
+    }
+    if (m_pendingUnmounts.contains(mp)) {
+        Q_EMIT networkShareUnmounted(mp, false,
+                                     QStringLiteral("Démontage déjà en cours."));
         return;
     }
     bool mounted = false;
@@ -2343,12 +2592,14 @@ void GameManager::unmountNetworkMount(const QString &mountPoint)
                                      QStringLiteral("Démontage impossible : ni sudo ni pkexec disponible."));
         return;
     }
+    m_pendingUnmounts.insert(mp);
     auto *proc = new QProcess(this);
     proc->setProcessChannelMode(QProcess::MergedChannels);
     connect(proc, &QProcess::finished, this,
             [this, proc, mp](int exitCode, QProcess::ExitStatus status) {
                 const QString output = QString::fromLocal8Bit(proc->readAll()).trimmed();
                 proc->deleteLater();
+                m_pendingUnmounts.remove(mp);
                 const bool ok = (status == QProcess::NormalExit && exitCode == 0);
                 if (ok) {
                     m_resolvedNetworkCache.clear();
@@ -2368,6 +2619,7 @@ void GameManager::unmountNetworkMount(const QString &mountPoint)
                 if (error != QProcess::FailedToStart)
                     return;
                 proc->deleteLater();
+                m_pendingUnmounts.remove(mp);
                 Q_EMIT networkShareUnmounted(mp, false,
                                              QStringLiteral("Impossible de démarrer la commande de démontage."));
             });

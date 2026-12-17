@@ -68,7 +68,10 @@ bool VirtualGamepad::open(QString *error)
     if (m_fd >= 0)
         return true;
     // lecture et écriture : les requêtes de retour de force (vibrations) se lisent sur le même descripteur
-    const int fd = ::open("/dev/uinput", O_RDWR | O_NONBLOCK);
+    // O_CLOEXEC : le descripteur ne doit pas être hérité par les processus
+    // enfants (ssccli, wine, etc.), sinon la manette virtuelle survivrait à
+    // l'overlay.
+    const int fd = ::open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (error)
             *error = QStringLiteral("Manette à l'écran : /dev/uinput inaccessible (%1). "
@@ -177,7 +180,14 @@ void VirtualGamepad::button(int code, bool pressed)
 void VirtualGamepad::goHome()
 {
     // Plasma Mobile : « Afficher le bureau » ramène à l'écran d'accueil.
-    QProcess::startDetached(QStringLiteral("qdbus6"),
+    QString qdbus = QStandardPaths::findExecutable(QStringLiteral("qdbus6"));
+    if (qdbus.isEmpty())
+        qdbus = QStandardPaths::findExecutable(QStringLiteral("qdbus-qt6"));
+    if (qdbus.isEmpty())
+        qdbus = QStandardPaths::findExecutable(QStringLiteral("qdbus"));
+    if (qdbus.isEmpty())
+        return;
+    QProcess::startDetached(qdbus,
                             {QStringLiteral("org.kde.kglobalaccel"),
                              QStringLiteral("/component/kwin"),
                              QStringLiteral("org.kde.kglobalaccel.Component.invokeShortcut"),

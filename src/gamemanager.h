@@ -215,5 +215,9 @@ private:
     int m_gamepadRotation = 0;
     QTimer m_networkCheckTimer;
     QSet<QString> m_pendingMounts; // points de montage réservés (montage en cours)
+    QSet<QString> m_pendingMountSources; // sources (//hôte/partage ou hôte:/export) en cours de montage
+    QSet<QString> m_pendingUnmounts; // points de montage en cours de démontage
     mutable QHash<QString, QString> m_resolvedNetworkCache;
+    QHash<QString, quint64> m_iconTokens; // id de jeu -> dernière extraction demandée
+    QHash<QString, QProcess *> m_iconProcesses; // id de jeu -> wrestool en cours
 };

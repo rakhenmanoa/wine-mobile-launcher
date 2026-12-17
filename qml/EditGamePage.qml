@@ -217,8 +217,9 @@ Kirigami.ScrollablePage {
                                    fexStatsCheck.checked,
                                    fpsLimitBox.values[fpsLimitBox.currentIndex],
                                    networkFilesCheck.checked,
-                                   root.selectedServer || root.networkServer,
-                                   root.networkShare, root.networkType)
+                                   networkFilesCheck.checked ? (root.selectedServer || root.networkServer) : "",
+                                   networkFilesCheck.checked ? root.networkShare : "",
+                                   networkFilesCheck.checked ? root.networkType : "")
         } else {
             GameManager.addGame(nameField.text, exeField.text, argsField.text,
                                 prefixField.text, wineField.text, protonField.text,
@@ -231,8 +232,9 @@ Kirigami.ScrollablePage {
                                    fexStatsCheck.checked,
                                    fpsLimitBox.values[fpsLimitBox.currentIndex],
                                    networkFilesCheck.checked,
-                                   root.selectedServer || root.networkServer,
-                                   root.networkShare, root.networkType)
+                                   networkFilesCheck.checked ? (root.selectedServer || root.networkServer) : "",
+                                   networkFilesCheck.checked ? root.networkShare : "",
+                                   networkFilesCheck.checked ? root.networkType : "")
         }
         if (closePage)
             applicationWindow().pageStack.layers.clear()
@@ -384,7 +386,9 @@ Kirigami.ScrollablePage {
                         const server = editText.trim()
                         if (server !== "") {
                             root.networkServer = server
+                            exeField.text = "smb://" + server + "/"
                             root.refreshShares(server)
+                            root.scheduleSave()
                         }
                     }
                 }

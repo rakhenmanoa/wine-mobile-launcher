@@ -89,6 +89,10 @@ Kirigami.Page {
                 launchMsg.visible = false
                 return
             }
+            // Si la fiche du jeu est ouverte, c'est elle qui affiche l'erreur.
+            const layers = applicationWindow().pageStack.layers
+            if (layers && layers.depth > 0)
+                return
             launchMsg.type = Kirigami.MessageType.Error
             launchMsg.text = message !== "" ? message : "Lancement impossible."
             launchMsg.visible = true

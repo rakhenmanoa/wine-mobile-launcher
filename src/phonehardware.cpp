@@ -387,18 +387,31 @@ namespace PhoneHw
 	void Imu::reapSsc(SscChild& child)
 	{
 		int status = 0;
+		bool reaped = false;
 		if (child.pid > 0)
 		{
 			::kill(child.pid, SIGTERM);
-			::waitpid(child.pid, &status, 0);
+			pid_t r = ::waitpid(child.pid, &status, WNOHANG);
+			if (r == 0)
+			{
+				// Ne pas bloquer le timer de mouvement : SIGKILL ne peut pas être
+				// ignoré, puis on récupère immédiatement le processus.
+				::kill(child.pid, SIGKILL);
+				r = ::waitpid(child.pid, &status, 0);
+			}
+			reaped = (r == child.pid);
 		}
-		std::fprintf(stderr, "Phone input: ssccli --sensor %s ended (%s %d)\n", child.sensor ? child.sensor : "?",
-		             WIFSIGNALED(status) ? "signal" : "exit status",
-		             WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+		if (reaped)
+		{
+			std::fprintf(stderr, "Phone input: ssccli --sensor %s ended (%s %d)\n", child.sensor ? child.sensor : "?",
+			             WIFSIGNALED(status) ? "signal" : "exit status",
+			             WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+		}
 		if (child.fd >= 0)
 			::close(child.fd);
 		child.pid = -1;
 		child.fd = -1;
+		child.received = false;
 	}
 
 	// a child that ended by itself is started again (at most a few times, and not faster than once a second)
@@ -426,7 +439,11 @@ namespace PhoneHw
 			if (child->pid > 0)
 			{
 				::kill(child->pid, SIGTERM);
-				::waitpid(child->pid, nullptr, 0);
+				if (::waitpid(child->pid, nullptr, WNOHANG) == 0)
+				{
+					::kill(child->pid, SIGKILL);
+					::waitpid(child->pid, nullptr, 0);
+				}
 			}
 			if (child->fd >= 0)
 				::close(child->fd);
