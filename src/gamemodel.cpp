@@ -37,6 +37,8 @@ QVariant GameModel::data(const QModelIndex &index, int role) const
     case MotionSensitivityRole: return g.motionSensitivity;
     case FexStatsRole:    return g.fexStats;
     case FpsLimitRole:    return g.fpsLimit;
+    case NetworkFilesRole: return g.networkFiles;
+    case NetworkAvailableRole: return g.networkAvailable;
     case LastPlayedRole:  return g.lastPlayed;
     case RunningRole:     return m_runningIds.contains(g.id);
     }
@@ -67,6 +69,8 @@ QHash<int, QByteArray> GameModel::roleNames() const
         {MotionSensitivityRole, "motionSensitivity"},
         {FexStatsRole,   "fexStats"},
         {FpsLimitRole,   "fpsLimit"},
+        {NetworkFilesRole, "networkFiles"},
+        {NetworkAvailableRole, "networkAvailable"},
         {LastPlayedRole, "lastPlayed"},
         {RunningRole,    "running"}
     };
@@ -100,6 +104,8 @@ QVariantMap GameModel::get(int row) const
         {"motionSensitivity", g.motionSensitivity},
         {"fexStats", g.fexStats},
         {"fpsLimit", g.fpsLimit},
+        {"networkFiles", g.networkFiles},
+        {"networkAvailable", g.networkAvailable},
         {"lastPlayed", g.lastPlayed},
         {"running",    m_runningIds.contains(g.id)}
     };
@@ -110,6 +116,17 @@ void GameModel::addGame(const WineGame &game)
     beginInsertRows(QModelIndex(), m_games.size(), m_games.size());
     m_games.append(game);
     endInsertRows();
+}
+
+void GameModel::setNetworkAvailable(int row, bool available)
+{
+    if (row < 0 || row >= m_games.size())
+        return;
+    if (m_games[row].networkAvailable == available)
+        return;
+    m_games[row].networkAvailable = available;
+    const QModelIndex idx = index(row);
+    Q_EMIT dataChanged(idx, idx, {NetworkAvailableRole});
 }
 
 void GameModel::updateGame(int row, const WineGame &game)

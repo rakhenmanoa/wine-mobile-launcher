@@ -32,6 +32,8 @@ struct WineGame {
     double motionSensitivity = 1.0;
     bool fexStats = false;   // statistiques internes de FEX (FEX_PROFILESTATS), seulement utiles à MangoHud ; coûteuses
     int fpsLimit = 0;        // limiteur d'images par seconde (DXVK_FRAME_RATE), 0 = aucun
+    bool networkFiles = false; // l'exécutable / le dossier du jeu sont sur un partage réseau
+    bool networkAvailable = true; // dossier réseau actuellement accessible (état volatil)
     qint64 lastPlayed = 0;
 };
 
@@ -63,6 +65,8 @@ public:
         MotionSensitivityRole,
         FexStatsRole,
         FpsLimitRole,
+        NetworkFilesRole,
+        NetworkAvailableRole,
         LastPlayedRole,
         RunningRole
     };
@@ -80,6 +84,7 @@ public:
     void updateGame(int row, const WineGame &game);
     void removeGame(int row);
     void setRunning(const QString &id, bool running);
+    void setNetworkAvailable(int row, bool available);
 
     const WineGame &gameAt(int row) const;
     const QList<WineGame> &games() const { return m_games; }

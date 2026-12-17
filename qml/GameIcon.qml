@@ -11,6 +11,9 @@ Item {
     property string name: ""
     property string source: ""
     property bool running: false
+    property bool available: true
+
+    opacity: root.available ? 1.0 : 0.3
 
     implicitWidth: Kirigami.Units.iconSizes.large
     implicitHeight: implicitWidth

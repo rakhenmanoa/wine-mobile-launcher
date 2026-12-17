@@ -137,6 +137,7 @@ Kirigami.Page {
                         name: model.name
                         source: model.icon
                         running: model.running
+                        available: model.networkAvailable
                     }
 
                     ColumnLayout {
@@ -258,6 +259,7 @@ Kirigami.Page {
                                 name: model.name
                                 source: model.icon
                                 running: model.running
+                                available: model.networkAvailable
                             }
                         }
 

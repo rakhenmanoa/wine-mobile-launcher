@@ -108,6 +108,7 @@ Kirigami.ScrollablePage {
                 name: root.game !== null ? root.game.name : ""
                 source: root.game !== null ? root.game.icon : ""
                 running: root.game !== null && root.game.running
+                available: root.game !== null && root.game.networkAvailable
             }
             Kirigami.Heading {
                 Layout.fillWidth: true

@@ -7,7 +7,9 @@
 #include <QSet>
 #include <QSettings>
 #include <QString>
+#include <QTimer>
 #include <QUrl>
+#include <QVariantList>
 #include <QVariantMap>
 // QML_SINGLETON / QML_ELEMENT sont définis par QtQml (qqmlintegration.h), pas par QtCore.
 #include <QtQml>
@@ -65,7 +67,8 @@ public:
                              bool gamepad = false, bool zink = false,
                              bool wayland = false, bool touchMouse = false, bool fsr = false, int maxHeight = 0,
                              bool vibration = false, int motionMode = 0, double motionSensitivity = 1.0,
-                             bool fexStats = false, int fpsLimit = 0);
+                             bool fexStats = false, int fpsLimit = 0,
+                             bool networkFiles = false);
     Q_INVOKABLE void updateGame(int row, const QString &name, const QString &exePath,
                                 const QString &args, const QString &prefixPath,
                                 const QString &wineBinary, const QString &protonDir,
@@ -73,7 +76,8 @@ public:
                                 bool gamepad = false, bool zink = false,
                              bool wayland = false, bool touchMouse = false, bool fsr = false, int maxHeight = 0,
                              bool vibration = false, int motionMode = 0, double motionSensitivity = 1.0,
-                             bool fexStats = false, int fpsLimit = 0);
+                             bool fexStats = false, int fpsLimit = 0,
+                             bool networkFiles = false);
     Q_INVOKABLE void removeGame(int row);
     // Re-extrait l'icône de l'exécutable d'un jeu (remplace l'icône actuelle).
     Q_INVOKABLE void refreshIcon(int row);
@@ -88,6 +92,21 @@ public:
                                   const QString &overrideProton = {}) const;
 
     Q_INVOKABLE QString urlToPath(const QUrl &url) const;
+    // Résout un chemin (local ou réseau : smb://, sftp://, nfs://, UNC …) en
+    // chemin local utilisable par Wine, en montant automatiquement le partage
+    // réseau si nécessaire. Renvoie le chemin d'origine si le montage échoue.
+    Q_INVOKABLE QString resolveNetworkPath(const QString &path) const;
+    Q_INVOKABLE QString resolvePath(const QString &path) const { return resolveNetworkPath(path); }
+    // Découvre les PC partageant des dossiers SMB/NFS sur le réseau local via Avahi.
+    // Renvoie la liste des noms d'hôtes (ex. « machine.local »).
+    Q_INVOKABLE QStringList discoverNetworkServers() const;
+    // Liste les dossiers partagés (SMB via smbclient, NFS via showmount / Avahi)
+    // d'un serveur. Chaque entrée : { label, share, type }.
+    Q_INVOKABLE QVariantList discoverNetworkShares(const QString &server) const;
+    // Monte le partage dans /mnt/rp_localN (N = premier numéro libre), de façon
+    // asynchrone ; le résultat est signalé par networkShareMounted().
+    Q_INVOKABLE void mountNetworkShare(const QString &server, const QString &share,
+                                       const QString &type);
     Q_INVOKABLE void openPath(const QString &path) const;
     Q_INVOKABLE void clearLog();
     // Fichier où le journal est aussi enregistré quand le mode verbose est actif.
@@ -105,6 +124,8 @@ signals:
     void gamepadActiveChanged();
     void gamepadEditOnLaunchChanged();
     void gamepadUnavailable(const QString &message);
+    void networkShareMounted(const QString &server, const QString &share, bool success,
+                             const QString &mountPoint, const QString &message);
 
 private:
     void loadLibrary();
@@ -149,6 +170,9 @@ private:
     // PNG en cache, en gardant la plus grande variante (256×256 quand elle
     // existe) ; renvoie le chemin, ou vide avec la raison dans *error.
     QString extractExeIcon(const WineGame &game, QString *error = nullptr);
+    // Vérification rapide (sans montage) de la disponibilité d'un dossier réseau.
+    bool networkPathAvailable(const QString &path) const;
+    void checkNetworkAvailability();
 
     GameModel *m_model = nullptr;
     QHash<QString, QProcess *> m_processes; // id de jeu -> processus wine
@@ -164,4 +188,5 @@ private:
     QProcess *m_overlayProcess = nullptr; // « --gamepad-overlay » : manette virtuelle + overlay
     QSet<QString> m_gamepadGames; // jeux en cours avec la manette à l'écran
     int m_gamepadRotation = 0;
+    QTimer m_networkCheckTimer;
 };

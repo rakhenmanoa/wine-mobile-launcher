@@ -10,6 +10,10 @@ Kirigami.ScrollablePage {
 
     property int gameIndex: -1
     property bool prefixCreating: false
+    property var networkServers: []
+    property var networkShares: []
+    property bool networkShareMounting: false
+    property string selectedServer: ""
 
     title: gameIndex >= 0 ? "Modifier le jeu" : "Nouveau jeu"
 
@@ -39,8 +43,36 @@ Kirigami.ScrollablePage {
             motionSensitivitySlider.value = g.motionSensitivity
             fexStatsCheck.checked = g.fexStats
             fpsLimitBox.currentIndex = Math.max(0, fpsLimitBox.values.indexOf(g.fpsLimit))
+            networkFilesCheck.checked = g.networkFiles
         }
         loaded = true
+        root.refreshServers()
+    }
+
+    function refreshServers() {
+        root.networkServers = GameManager.discoverNetworkServers()
+        const m = /^smb:\/\/([^\/]+)/.exec(exeField.text)
+        const current = m ? m[1] : ""
+        if (current !== "" && root.networkServers.indexOf(current) < 0)
+            root.networkServers = [current].concat(root.networkServers)
+        const idx = root.networkServers.indexOf(current)
+        if (idx >= 0) {
+            serverBox.currentIndex = idx
+            root.selectedServer = current
+            root.refreshShares(current)
+        } else {
+            root.networkShares = []
+            root.selectedServer = ""
+        }
+    }
+
+    function refreshShares(server) {
+        if (server === "" || server === undefined) {
+            root.networkShares = []
+            return
+        }
+        root.selectedServer = server
+        root.networkShares = GameManager.discoverNetworkShares(server)
     }
 
     // Jeu existant : enregistrement automatique (légèrement différé pendant la frappe)
@@ -84,7 +116,8 @@ Kirigami.ScrollablePage {
                                    vibrationCheck.checked, motionModeBox.currentIndex,
                                    motionSensitivitySlider.value,
                                    fexStatsCheck.checked,
-                                   fpsLimitBox.values[fpsLimitBox.currentIndex])
+                                   fpsLimitBox.values[fpsLimitBox.currentIndex],
+                                   networkFilesCheck.checked)
         } else {
             GameManager.addGame(nameField.text, exeField.text, argsField.text,
                                 prefixField.text, wineField.text, protonField.text,
@@ -95,7 +128,8 @@ Kirigami.ScrollablePage {
                                    vibrationCheck.checked, motionModeBox.currentIndex,
                                    motionSensitivitySlider.value,
                                    fexStatsCheck.checked,
-                                   fpsLimitBox.values[fpsLimitBox.currentIndex])
+                                   fpsLimitBox.values[fpsLimitBox.currentIndex],
+                                   networkFilesCheck.checked)
         }
         if (closePage)
             applicationWindow().pageStack.layers.clear()
@@ -108,6 +142,17 @@ Kirigami.ScrollablePage {
             prefixMsg.type = success ? Kirigami.MessageType.Positive : Kirigami.MessageType.Error
             prefixMsg.text = message
             prefixMsg.visible = true
+        }
+        function onNetworkShareMounted(server, share, success, mountPoint, message) {
+            root.networkShareMounting = false
+            shareMsg.type = success ? Kirigami.MessageType.Positive : Kirigami.MessageType.Error
+            shareMsg.text = message
+            shareMsg.visible = true
+            if (success && mountPoint !== "") {
+                exeField.text = mountPoint + "/"
+                networkFilesCheck.checked = true
+                root.scheduleSave()
+            }
         }
     }
 
@@ -123,6 +168,13 @@ Kirigami.ScrollablePage {
         }
         Kirigami.InlineMessage {
             id: prefixMsg
+
+            Layout.fillWidth: true
+            showCloseButton: true
+            visible: false
+        }
+        Kirigami.InlineMessage {
+            id: shareMsg
 
             Layout.fillWidth: true
             showCloseButton: true
@@ -149,6 +201,80 @@ Kirigami.ScrollablePage {
                 Kirigami.FormData.label: "Nom du jeu :"
                 Layout.fillWidth: true
                 placeholderText: "Ex. : Mon jeu Windows"
+            }
+
+            QQC2.CheckBox {
+                id: networkFilesCheck
+                onToggled: root.scheduleSave()
+
+                Layout.fillWidth: true
+                text: "Fichiers sur un dossier réseau (montage automatique)"
+            }
+
+            RowLayout {
+                Kirigami.FormData.label: "Serveur (réseau, Avahi) :"
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                QQC2.ComboBox {
+                    id: serverBox
+                    Layout.fillWidth: true
+                    enabled: networkFilesCheck.checked
+                    model: root.networkServers
+                    onActivated: {
+                        if (currentIndex >= 0 && currentIndex < root.networkServers.length) {
+                            const server = root.networkServers[currentIndex]
+                            exeField.text = "smb://" + server + "/"
+                            root.refreshShares(server)
+                            root.scheduleSave()
+                        }
+                    }
+                }
+                QQC2.ToolButton {
+                    icon.name: "view-refresh-symbolic"
+                    enabled: networkFilesCheck.checked
+                    onClicked: root.refreshServers()
+                }
+            }
+
+            RowLayout {
+                Kirigami.FormData.label: "Dossier réseau :"
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                QQC2.ComboBox {
+                    id: shareBox
+                    Layout.fillWidth: true
+                    model: root.networkShares
+                    textRole: "label"
+                    enabled: root.networkShares.length > 0
+                    displayText: root.networkShares.length > 0 ? currentText
+                                 : (root.selectedServer !== ""
+                                    ? "Aucun partage trouvé" : "Choisir un serveur")
+                }
+                QQC2.ToolButton {
+                    icon.name: "view-refresh-symbolic"
+                    enabled: root.selectedServer !== ""
+                    onClicked: root.refreshShares(root.selectedServer)
+                }
+                QQC2.Button {
+                    text: root.networkShareMounting ? "Montage…" : "Monter"
+                    icon.name: "drive-removable-media-symbolic"
+                    enabled: shareBox.currentIndex >= 0 && !root.networkShareMounting
+                    onClicked: {
+                        const idx = shareBox.currentIndex
+                        if (idx < 0 || idx >= root.networkShares.length)
+                            return
+                        const s = root.networkShares[idx]
+                        root.networkShareMounting = true
+                        shareMsg.visible = false
+                        GameManager.mountNetworkShare(root.selectedServer, s.share, s.type)
+                    }
+                }
+                QQC2.BusyIndicator {
+                    visible: root.networkShareMounting
+                    running: root.networkShareMounting
+                }
             }
 
             RowLayout {
@@ -250,15 +376,6 @@ Kirigami.ScrollablePage {
                 text: "Statistiques FEX pour MangoHud (ralentit le jeu)"
             }
 
-            QQC2.ComboBox {
-                id: fpsLimitBox
-                Kirigami.FormData.label: "Limite d'images :"
-                readonly property var values: [0, 20, 24, 30, 40, 45, 60, 90, 120]
-                Layout.fillWidth: true
-                model: ["Aucune limite", "20 fps", "24 fps", "30 fps", "40 fps", "45 fps", "60 fps", "90 fps", "120 fps"]
-                onActivated: root.scheduleSave()
-            }
-
             RowLayout {
                 Kirigami.FormData.label: "Icône :"
                 Layout.fillWidth: true
@@ -289,6 +406,15 @@ Kirigami.ScrollablePage {
             visible: tabs.currentIndex === 1
             wideMode: false
             Layout.fillWidth: true
+
+            QQC2.ComboBox {
+                id: fpsLimitBox
+                Kirigami.FormData.label: "Limite d'images :"
+                readonly property var values: [0, 20, 24, 30, 40, 45, 60, 90, 120]
+                Layout.fillWidth: true
+                model: ["Aucune limite", "20 fps", "24 fps", "30 fps", "40 fps", "45 fps", "60 fps", "90 fps", "120 fps"]
+                onActivated: root.scheduleSave()
+            }
 
             QQC2.CheckBox {
                 id: fullscreenCheck
