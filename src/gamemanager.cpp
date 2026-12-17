@@ -227,6 +227,24 @@ bool localMountpointUsed(int index)
     return false;
 }
 
+bool mountPointIsMounted(const QString &path)
+{
+    const QString clean = QDir::cleanPath(path);
+    for (const MountEntry &entry : readMounts()) {
+        if (QDir::cleanPath(entry.mountPoint) == clean)
+            return true;
+    }
+    return false;
+}
+
+// Point de montage /mnt/rp_localN d'un chemin de jeu, ou vide.
+QString mountPointForPath(const QString &path)
+{
+    static const QRegularExpression re(QStringLiteral("^(/mnt/rp_local\\d+)(/.*)?$"));
+    const QRegularExpressionMatch m = re.match(path.trimmed());
+    return m.hasMatch() ? m.captured(1) : QString();
+}
+
 struct NetworkTarget {
     QString host;
     int port = 445;
@@ -533,6 +551,8 @@ GameManager::GameManager(QObject *parent)
     loadLibrary();
     appendLog(QStringLiteral("Bibliothèque chargée : %1 jeu(x).")
                   .arg(m_model->rowCount()));
+    connect(this, &GameManager::networkShareAutoMounted, this,
+            &GameManager::handleAutoMountResult);
     m_networkCheckTimer.setInterval(2000);
     connect(&m_networkCheckTimer, &QTimer::timeout, this, &GameManager::checkNetworkAvailability);
     m_networkCheckTimer.start();
@@ -1376,12 +1396,56 @@ void GameManager::launchGame(int row)
     }
     logArchitectureHint(runner);
 
+    // Serveur réseau confirmé injoignable : inutile de tenter le montage.
+    if (game.networkFiles) {
+        const NetworkTarget target = networkTargetForGame(game);
+        if (!target.host.isEmpty()) {
+            const QString key = target.host + QLatin1Char(':') + QString::number(target.port);
+            if (m_serverReachable.contains(key) && !m_serverReachable.value(key)) {
+                appendLog(QStringLiteral("Dossier réseau non accessible pour « ") + game.name + QStringLiteral(" »."));
+                Q_EMIT gameLaunched(row, false, QStringLiteral("Dossier réseau non accessible"));
+                return;
+            }
+        }
+    }
+
+    // Jeu sur un partage déjà configuré (/mnt/rp_localN) dont le montage a
+    // disparu (redémarrage, démontage) : on le remonte avant de lancer.
+    const QString gameMountPoint = mountPointForPath(game.exePath);
+    if (game.networkFiles && !gameMountPoint.isEmpty()
+        && !mountPointIsMounted(gameMountPoint)
+        && !game.networkServer.trimmed().isEmpty()
+        && !game.networkShare.trimmed().isEmpty()
+        && (game.networkType == QLatin1String("smb") || game.networkType == QLatin1String("nfs"))) {
+        if (m_autoMountRunning && m_currentAutoMountJob.gameId == game.id) {
+            appendLog(QStringLiteral("Montage automatique de « ") + game.name + QStringLiteral(" » déjà en cours…"));
+            return;
+        }
+        for (const AutoMountJob &job : m_autoMountQueue) {
+            if (job.gameId == game.id) {
+                appendLog(QStringLiteral("Montage automatique de « ") + game.name + QStringLiteral(" » déjà en attente…"));
+                return;
+            }
+        }
+        m_autoMountAttempted.insert((game.networkType + QLatin1Char(':')
+                                     + game.networkServer + QLatin1Char(':')
+                                     + game.networkShare).trimmed().toLower());
+        enqueueAutoMount(game, row);
+        return;
+    }
+
     const QString resolvedExe = resolveNetworkPath(game.exePath);
     const QFileInfo exeInfo(resolvedExe);
     if (game.exePath.isEmpty() || !exeInfo.exists() || !exeInfo.isFile()) {
         appendLog(QStringLiteral("Exécutable introuvable : ") + game.exePath
                   + (resolvedExe != game.exePath ? QStringLiteral(" (résolu : ") + resolvedExe + QStringLiteral(")") : QString()));
-        Q_EMIT gameLaunched(row, false, QStringLiteral("Exécutable introuvable."));
+        const bool networkMissing = game.networkFiles
+            && ((!gameMountPoint.isEmpty() && !mountPointIsMounted(gameMountPoint))
+                || game.exePath.trimmed().contains(QLatin1String("://"))
+                || game.exePath.trimmed().startsWith(QLatin1String("\\\\")));
+        Q_EMIT gameLaunched(row, false,
+                            networkMissing ? QStringLiteral("Dossier réseau non accessible")
+                                           : QStringLiteral("Exécutable introuvable."));
         return;
     }
     if (resolvedExe != game.exePath)
@@ -2289,19 +2353,165 @@ void GameManager::checkNetworkAvailability()
         bool available = true;
         if (game.networkFiles) {
             const NetworkTarget target = networkTargetForGame(game);
+            const QString portKey = target.host + QLatin1Char(':') + QString::number(target.port);
             if (!target.host.isEmpty()) {
-                const QString key = target.host + QLatin1Char(':') + QString::number(target.port);
                 probeServer(target.host, target.port);
-                if (m_serverReachable.contains(key) && !m_serverReachable.value(key))
+                if (m_serverReachable.contains(portKey) && !m_serverReachable.value(portKey))
                     available = false;
                 else
                     available = networkPathAvailable(game.exePath);
             } else {
                 available = networkPathAvailable(game.exePath);
             }
+            // Remontage automatique des partages déjà configurés dès que le
+            // serveur est confirmé joignable (une seule tentative par session
+            // pour ne pas redemander un mot de passe en boucle).
+            const QString mp = mountPointForPath(game.exePath);
+            if (!mp.isEmpty() && !mountPointIsMounted(mp)
+                && m_serverReachable.value(portKey, false)
+                && !game.networkServer.trimmed().isEmpty()
+                && !game.networkShare.trimmed().isEmpty()
+                && (game.networkType == QLatin1String("smb") || game.networkType == QLatin1String("nfs"))) {
+                const QString spec = game.networkType == QLatin1String("smb")
+                    ? QStringLiteral("//") + game.networkServer + QLatin1Char('/') + game.networkShare
+                    : game.networkServer + QLatin1Char(':') + game.networkShare;
+                const QString specKey = spec.toLower();
+                if (!m_autoMountAttempted.contains(specKey)
+                    && !m_pendingMountSources.contains(specKey)) {
+                    m_autoMountAttempted.insert(specKey);
+                    enqueueAutoMount(game);
+                }
+            }
         }
         m_model->setNetworkAvailable(i, available);
     }
+}
+
+void GameManager::enqueueAutoMount(const WineGame &game, int launchRow)
+{
+    const QString mp = mountPointForPath(game.exePath);
+    const QString type = game.networkType.trimmed().toLower();
+    if (mp.isEmpty() || (type != QLatin1String("smb") && type != QLatin1String("nfs"))
+        || game.networkServer.trimmed().isEmpty() || game.networkShare.trimmed().isEmpty())
+        return;
+    AutoMountJob job;
+    job.server = game.networkServer.trimmed();
+    job.share = game.networkShare.trimmed();
+    job.type = type;
+    job.mountPoint = mp;
+    job.gameId = game.id;
+    job.launchRow = launchRow;
+
+    if (m_autoMountRunning && m_currentAutoMountJob.server == job.server
+        && m_currentAutoMountJob.share == job.share
+        && m_currentAutoMountJob.gameId == job.gameId) {
+        if (launchRow >= 0)
+            m_currentAutoMountJob.launchRow = launchRow;
+        return;
+    }
+    for (AutoMountJob &queued : m_autoMountQueue) {
+        if (queued.gameId == job.gameId) {
+            if (launchRow >= 0)
+                queued.launchRow = launchRow;
+            return;
+        }
+    }
+    m_autoMountQueue.append(job);
+    processAutoMountQueue();
+}
+
+void GameManager::processAutoMountQueue()
+{
+    if (m_autoMountRunning || m_autoMountQueue.isEmpty())
+        return;
+    m_autoMountRunning = true;
+    m_currentAutoMountJob = m_autoMountQueue.takeFirst();
+    const AutoMountJob job = m_currentAutoMountJob;
+    // Le résultat arrive par networkShareAutoMounted (éventuellement de façon
+    // synchrone si le partage est déjà monté ou invalide).
+    mountNetworkShare(job.server, job.share, job.type, {}, {}, job.mountPoint, true);
+}
+
+void GameManager::handleAutoMountResult(const QString &server, const QString &share,
+                                        bool success, const QString &mountPoint,
+                                        const QString &message)
+{
+    if (!m_autoMountRunning)
+        return;
+    const AutoMountJob job = m_currentAutoMountJob;
+    m_autoMountRunning = false;
+    const QString spec = job.type == QLatin1String("smb")
+        ? QStringLiteral("//") + server + QLatin1Char('/') + share
+        : server + QLatin1Char(':') + share;
+
+    if (success && !mountPoint.isEmpty()) {
+        bool changed = false;
+        for (int i = 0; i < m_model->rowCount(); ++i) {
+            WineGame g = m_model->gameAt(i);
+            const QString exe = g.exePath.trimmed();
+            if (exe != job.mountPoint && !exe.startsWith(job.mountPoint + QLatin1Char('/')))
+                continue;
+            // Ne pas toucher un jeu explicitement associé à un autre partage.
+            if (g.networkFiles && !g.networkServer.trimmed().isEmpty()
+                && (g.networkServer.trimmed() != job.server
+                    || (!g.networkShare.trimmed().isEmpty()
+                        && g.networkShare.trimmed() != job.share)))
+                continue;
+            bool rowChanged = false;
+            if (mountPoint != job.mountPoint) {
+                g.exePath = mountPoint + exe.mid(job.mountPoint.size());
+                rowChanged = true;
+            }
+            if (g.networkServer.trimmed().isEmpty()) {
+                g.networkServer = job.server;
+                g.networkFiles = true;
+                rowChanged = true;
+            }
+            if (g.networkShare.trimmed().isEmpty()) {
+                g.networkShare = job.share;
+                rowChanged = true;
+            }
+            if (g.networkType.trimmed().isEmpty()) {
+                g.networkType = job.type;
+                rowChanged = true;
+            }
+            if (rowChanged) {
+                m_model->updateGame(i, g);
+                changed = true;
+            }
+        }
+        if (changed)
+            saveLibrary();
+        appendLog(spec + QStringLiteral(" monté automatiquement dans ") + mountPoint + QStringLiteral("."));
+        if (job.launchRow >= 0 && !job.gameId.isEmpty()) {
+            int row = -1;
+            for (int i = 0; i < m_model->rowCount(); ++i) {
+                if (m_model->gameAt(i).id == job.gameId) {
+                    row = i;
+                    break;
+                }
+            }
+            if (row >= 0)
+                QTimer::singleShot(0, this, [this, row]() { launchGame(row); });
+        }
+    } else if (!success) {
+        const QString msg = message.isEmpty()
+            ? QStringLiteral("Montage réseau automatique impossible.")
+            : message;
+        appendLog(spec + QStringLiteral(" : montage automatique échoué — ") + msg);
+        if (job.launchRow >= 0 && !job.gameId.isEmpty()) {
+            int row = -1;
+            for (int i = 0; i < m_model->rowCount(); ++i) {
+                if (m_model->gameAt(i).id == job.gameId) {
+                    row = i;
+                    break;
+                }
+            }
+            if (row >= 0)
+                Q_EMIT gameLaunched(row, false, QStringLiteral("Dossier réseau non accessible"));
+        }
+    }
+    QTimer::singleShot(0, this, &GameManager::processAutoMountQueue);
 }
 
 QStringList GameManager::discoverNetworkServers() const
@@ -2527,15 +2737,24 @@ bool GameManager::privilegedCommand(const QString &script, QString &program,
 
 void GameManager::mountNetworkShare(const QString &server, const QString &share,
                                     const QString &type, const QString &user,
-                                    const QString &password)
+                                    const QString &password,
+                                    const QString &preferredMountPoint,
+                                    bool automatic)
 {
     const QString host = server.trimmed();
     const QString remote = share.trimmed();
     const QString kind = type.trimmed().toLower();
+    auto notify = [this, automatic](const QString &s, const QString &sh, bool ok,
+                                    const QString &mp, const QString &msg) {
+        if (automatic)
+            Q_EMIT networkShareAutoMounted(s, sh, ok, mp, msg);
+        else
+            Q_EMIT networkShareMounted(s, sh, ok, mp, msg);
+    };
     if (host.isEmpty() || remote.isEmpty()
         || (kind != QLatin1String("smb") && kind != QLatin1String("nfs"))) {
-        Q_EMIT networkShareMounted(host, remote, false, QString(),
-                                   QStringLiteral("Serveur ou dossier partagé invalide."));
+        notify(host, remote, false, QString(),
+               QStringLiteral("Serveur ou dossier partagé invalide."));
         return;
     }
     if (!mountHelperAvailable(kind)) {
@@ -2543,7 +2762,7 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
             ? QStringLiteral("Montage SMB impossible : mount.cifs absent (installez cifs-utils).")
             : QStringLiteral("Montage NFS impossible : mount.nfs absent (installez nfs-utils).");
         appendLog(msg);
-        Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+        notify(host, remote, false, QString(), msg);
         return;
     }
 
@@ -2555,24 +2774,33 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
     const QString existing = findExistingMount(spec);
     if (!existing.isEmpty()) {
         appendLog(QStringLiteral("Partage déjà monté : %1 → %2").arg(spec, existing));
-        Q_EMIT networkShareMounted(host, remote, true, existing,
-                                   QStringLiteral("Partage déjà monté dans %1.").arg(existing));
+        notify(host, remote, true, existing,
+               QStringLiteral("Partage déjà monté dans %1.").arg(existing));
         return;
     }
     const QString specKey = spec.toLower();
     if (m_pendingMountSources.contains(specKey)) {
         const QString msg = QStringLiteral("Montage déjà en cours pour ce partage.");
         appendLog(msg);
-        Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+        notify(host, remote, false, QString(), msg);
         return;
     }
     m_pendingMountSources.insert(specKey);
 
     int index = 0;
     QString mountPoint;
-    do {
-        mountPoint = QStringLiteral("/mnt/rp_local") + QString::number(index++);
-    } while (localMountpointUsed(index - 1) || m_pendingMounts.contains(mountPoint));
+    // Pour un remontage automatique, on privilégie le point de montage
+    // d'origine afin que les chemins déjà enregistrés restent valides.
+    static const QRegularExpression preferredRe(QStringLiteral("^/mnt/rp_local\\d+$"));
+    if (preferredRe.match(preferredMountPoint).hasMatch()
+        && !localMountpointUsed(preferredMountPoint.mid(13).toInt())
+        && !m_pendingMounts.contains(preferredMountPoint)) {
+        mountPoint = preferredMountPoint;
+    } else {
+        do {
+            mountPoint = QStringLiteral("/mnt/rp_local") + QString::number(index++);
+        } while (localMountpointUsed(index - 1) || m_pendingMounts.contains(mountPoint));
+    }
     m_pendingMounts.insert(mountPoint);
 
     std::shared_ptr<QTemporaryFile> credFile;
@@ -2599,7 +2827,7 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
                 m_pendingMountSources.remove(specKey);
                 const QString msg = QStringLiteral("Impossible de créer le fichier d'identifiants SMB.");
                 appendLog(msg);
-                Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+                notify(host, remote, false, QString(), msg);
                 return;
             }
             credFile->setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
@@ -2611,7 +2839,7 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
                 m_pendingMountSources.remove(specKey);
                 const QString msg = QStringLiteral("Impossible d'écrire le fichier d'identifiants SMB.");
                 appendLog(msg);
-                Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+                notify(host, remote, false, QString(), msg);
                 return;
             }
             opts = QStringLiteral("credentials=%1,").arg(credFile->fileName()) + opts;
@@ -2641,14 +2869,14 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
         m_pendingMountSources.remove(specKey);
         const QString msg = QStringLiteral("Montage impossible : ni sudo ni pkexec disponible.");
         appendLog(msg);
-        Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+        notify(host, remote, false, QString(), msg);
         return;
     }
 
     auto *proc = new QProcess(this);
     proc->setProcessChannelMode(QProcess::MergedChannels);
-    connect(proc, &QProcess::finished, this,
-            [this, proc, host, remote, mountPoint, specKey, credFile](int exitCode, QProcess::ExitStatus status) {
+            connect(proc, &QProcess::finished, this,
+            [this, proc, host, remote, mountPoint, specKey, credFile, notify](int exitCode, QProcess::ExitStatus status) {
                 const QString output = QString::fromLocal8Bit(proc->readAll()).trimmed();
                 proc->deleteLater();
                 m_pendingMounts.remove(mountPoint);
@@ -2666,18 +2894,18 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
                 if (ok) {
                     appendLog(QStringLiteral("Partage réseau monté : %1:%2 → %3")
                                   .arg(host, remote, mountPoint));
-                    Q_EMIT networkShareMounted(host, remote, true, mountPoint,
-                                               QStringLiteral("Partage monté dans %1.").arg(mountPoint));
+                    notify(host, remote, true, mountPoint,
+                           QStringLiteral("Partage monté dans %1.").arg(mountPoint));
                 } else {
                     const QString msg = output.isEmpty()
                         ? QStringLiteral("Échec du montage (code %1).").arg(exitCode)
                         : output;
                     appendLog(QStringLiteral("Échec du montage de %1:%2 : %3").arg(host, remote, msg));
-                    Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+                    notify(host, remote, false, QString(), msg);
                 }
             });
-    connect(proc, &QProcess::errorOccurred, this,
-            [this, proc, host, remote, mountPoint, specKey, credFile](QProcess::ProcessError error) {
+            connect(proc, &QProcess::errorOccurred, this,
+            [this, proc, host, remote, mountPoint, specKey, credFile, notify](QProcess::ProcessError error) {
                 if (error != QProcess::FailedToStart)
                     return;
                 proc->deleteLater();
@@ -2685,10 +2913,31 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
                 m_pendingMountSources.remove(specKey);
                 const QString msg = QStringLiteral("Impossible de démarrer la commande de montage.");
                 appendLog(msg);
-                Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+                notify(host, remote, false, QString(), msg);
             });
     appendLog(QStringLiteral("Montage de %1 dans %2…").arg(spec, mountPoint));
     proc->start(program, arguments);
+}
+
+QString GameManager::mountedNetworkPath(const QString &path) const
+{
+    const QString mp = mountPointForPath(path);
+    return (!mp.isEmpty() && mountPointIsMounted(mp)) ? mp : QString();
+}
+
+QString GameManager::mountedNetworkShare(const QString &server, const QString &share,
+                                         const QString &type) const
+{
+    const QString host = server.trimmed();
+    const QString remote = share.trimmed();
+    const QString kind = type.trimmed().toLower();
+    if (host.isEmpty() || remote.isEmpty()
+        || (kind != QLatin1String("smb") && kind != QLatin1String("nfs")))
+        return QString();
+    const QString spec = kind == QLatin1String("smb")
+        ? QStringLiteral("//") + host + QLatin1Char('/') + remote
+        : host + QLatin1Char(':') + remote;
+    return findExistingMount(spec);
 }
 
 void GameManager::unmountNetworkMount(const QString &mountPoint)

@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QList>
 #include <QSet>
 #include <QSettings>
 #include <QString>
@@ -118,9 +119,14 @@ public:
     Q_INVOKABLE void mountNetworkShare(const QString &server, const QString &share,
                                        const QString &type,
                                        const QString &user = {},
-                                       const QString &password = {});
+                                       const QString &password = {},
+                                       const QString &preferredMountPoint = {},
+                                       bool automatic = false);
     // Démonte un point de montage /mnt/rp_localN (asynchrone).
     Q_INVOKABLE void unmountNetworkMount(const QString &mountPoint);
+    Q_INVOKABLE QString mountedNetworkPath(const QString &path) const;
+    Q_INVOKABLE QString mountedNetworkShare(const QString &server, const QString &share,
+                                            const QString &type) const;
     Q_INVOKABLE void openPath(const QString &path) const;
     Q_INVOKABLE void clearLog();
     // Fichier où le journal est aussi enregistré quand le mode verbose est actif.
@@ -140,6 +146,8 @@ signals:
     void gamepadUnavailable(const QString &message);
     void networkShareMounted(const QString &server, const QString &share, bool success,
                              const QString &mountPoint, const QString &message);
+    void networkShareAutoMounted(const QString &server, const QString &share, bool success,
+                                 const QString &mountPoint, const QString &message);
     void networkShareUnmounted(const QString &mountPoint, bool success, const QString &message);
     void networkServersChanged(const QStringList &servers);
     void networkSharesChanged(const QString &server, const QVariantList &shares);
@@ -195,6 +203,15 @@ private:
     void checkNetworkAvailability();
     // Sonde TCP non bloquante de l'hôte (port SMB 445 ou NFS 2049).
     void probeServer(const QString &host, int port);
+    // Remonte automatiquement un partage déjà configuré (jeu sur /mnt/rp_localN).
+    struct AutoMountJob {
+        QString server, share, type, mountPoint, gameId;
+        int launchRow = -1;
+    };
+    void enqueueAutoMount(const WineGame &game, int launchRow = -1);
+    void processAutoMountQueue();
+    void handleAutoMountResult(const QString &server, const QString &share, bool success,
+                               const QString &mountPoint, const QString &message);
 
     int findGameRow(const QString &gameId) const;
     // Exécute une commande privilégiée (root, sudo -n ou pkexec) et renvoie
@@ -224,6 +241,10 @@ private:
     QHash<QString, bool> m_serverReachable; // « hôte:port » -> dernier état de connexion
     QHash<QString, qint64> m_serverLastProbe; // « hôte:port » -> date de dernière sonde (ms)
     QSet<QString> m_probingServers; // sondes TCP en cours
+    QList<AutoMountJob> m_autoMountQueue;
+    AutoMountJob m_currentAutoMountJob;
+    bool m_autoMountRunning = false;
+    QSet<QString> m_autoMountAttempted;
     QHash<QString, quint64> m_iconTokens; // id de jeu -> dernière extraction demandée
     QHash<QString, QProcess *> m_iconProcesses; // id de jeu -> wrestool en cours
 };

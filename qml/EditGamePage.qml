@@ -98,6 +98,8 @@ Kirigami.ScrollablePage {
     property string networkType: ""
     property string pendingShare: ""
     property string pendingType: ""
+    property string mountedExePoint: ""
+    property bool selectedShareMounted: false
 
     title: gameIndex >= 0 ? "Modifier le jeu" : "Nouveau jeu"
 
@@ -134,6 +136,23 @@ Kirigami.ScrollablePage {
         }
         loaded = true
         root.refreshServers()
+        root.refreshMountState()
+    }
+
+    // État réel des montages : boutons Monter / Démonter grisés selon que le
+    // partage ou le dossier du jeu est effectivement monté.
+    function refreshMountState() {
+        const mp = GameManager.mountedNetworkPath(exeField.text.trim())
+        if (root.mountedExePoint !== mp)
+            root.mountedExePoint = mp
+        let mounted = false
+        if (networkFilesCheck.checked && shareBox.currentIndex >= 0
+            && shareBox.currentIndex < root.networkShares.length) {
+            const s = root.networkShares[shareBox.currentIndex]
+            mounted = GameManager.mountedNetworkShare(root.selectedServer, s.share, s.type) !== ""
+        }
+        if (root.selectedShareMounted !== mounted)
+            root.selectedShareMounted = mounted
     }
 
     // Serveur associé au jeu : champ enregistré, sinon déduit de l'exécutable
@@ -190,6 +209,12 @@ Kirigami.ScrollablePage {
         id: saveTimer
         interval: 700
         onTriggered: root.save(false)
+    }
+    Timer {
+        interval: 2000
+        repeat: true
+        running: networkFilesCheck.checked
+        onTriggered: root.refreshMountState()
     }
 
     function save(closePage) {
@@ -259,12 +284,14 @@ Kirigami.ScrollablePage {
                 root.networkType = root.pendingType
                 root.scheduleSave()
             }
+            root.refreshMountState()
         }
         function onNetworkShareUnmounted(mountPoint, success, message) {
             root.networkUnmounting = false
             shareMsg.type = success ? Kirigami.MessageType.Positive : Kirigami.MessageType.Error
             shareMsg.text = message
             shareMsg.visible = true
+            root.refreshMountState()
         }
         function onNetworkServersChanged(servers) {
             root.discoveringServers = false
@@ -290,7 +317,8 @@ Kirigami.ScrollablePage {
             if (server !== root.selectedServer)
                 return
             root.discoveringShares = false
-            root.networkShares = shares || []
+                            root.networkShares = shares || []
+            root.refreshMountState()
             // Restaurer le partage enregistré s'il est présent.
             if (root.networkShare !== "") {
                 for (let i = 0; i < root.networkShares.length; ++i) {
@@ -354,7 +382,10 @@ Kirigami.ScrollablePage {
 
             QQC2.CheckBox {
                 id: networkFilesCheck
-                onToggled: root.scheduleSave()
+                onToggled: {
+                    root.scheduleSave()
+                    root.refreshMountState()
+                }
 
                 Layout.fillWidth: true
                 text: "Fichiers sur un dossier réseau (montage automatique)"
@@ -425,6 +456,7 @@ Kirigami.ScrollablePage {
                                             + root.selectedServer
                                             + (s.share.startsWith("/") ? s.share + "/" : "/" + s.share + "/")
                             root.scheduleSave()
+                            root.refreshMountState()
                         }
                     }
                 }
@@ -437,7 +469,7 @@ Kirigami.ScrollablePage {
                     text: root.networkShareMounting ? "Montage…" : "Monter"
                     icon.name: "drive-removable-media-symbolic"
                     enabled: shareBox.currentIndex >= 0 && !root.networkShareMounting
-                             && !root.discoveringShares
+                             && !root.discoveringShares && !root.selectedShareMounted
                     onClicked: {
                         const idx = shareBox.currentIndex
                         if (idx < 0 || idx >= root.networkShares.length)
@@ -455,14 +487,13 @@ Kirigami.ScrollablePage {
                     text: root.networkUnmounting ? "Démontage…" : "Démonter"
                     icon.name: "drive-removable-media-symbolic"
                     enabled: networkFilesCheck.checked && !root.networkUnmounting
-                             && /^\/mnt\/rp_local\d+(\/|$)/.test(exeField.text.trim())
+                             && root.mountedExePoint !== ""
                     onClicked: {
-                        const m = /^\/mnt\/rp_local\d+/.exec(exeField.text.trim())
-                        if (!m)
+                        if (root.mountedExePoint === "")
                             return
                         root.networkUnmounting = true
                         shareMsg.visible = false
-                        GameManager.unmountNetworkMount(m[0])
+                        GameManager.unmountNetworkMount(root.mountedExePoint)
                     }
                 }
                 QQC2.BusyIndicator {
@@ -498,6 +529,7 @@ Kirigami.ScrollablePage {
                 QQC2.TextField {
                     id: exeField
                     onTextEdited: root.scheduleSave()
+                    onTextChanged: root.refreshMountState()
 
                     Layout.fillWidth: true
                     placeholderText: "/chemin/vers/jeu.exe"

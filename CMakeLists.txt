@@ -36,6 +36,7 @@ qt_add_qml_module(wine-mobile-launcher
         qml/EditGamePage.qml
         qml/SettingsPage.qml
         qml/GamepadOverlay.qml
+        qml/ToastMessage.qml
     SOURCES
         src/gamemodel.h
         src/gamemodel.cpp

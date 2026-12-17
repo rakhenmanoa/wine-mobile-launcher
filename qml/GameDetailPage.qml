@@ -33,6 +33,11 @@ Kirigami.ScrollablePage {
             if (row !== root.gameIndex)
                 return
             if (!success) {
+                if (message === "Dossier réseau non accessible") {
+                    launchMsg.visible = false
+                    launchToast.showMessage(message, 4000)
+                    return
+                }
                 launchMsg.type = Kirigami.MessageType.Error
                 launchMsg.text = message !== "" ? message : "Lancement impossible."
                 launchMsg.visible = true
@@ -40,6 +45,11 @@ Kirigami.ScrollablePage {
                 launchMsg.visible = false
             }
         }
+    }
+
+    ToastMessage {
+        id: launchToast
+        parent: root.Window.contentItem
     }
 
     actions: [

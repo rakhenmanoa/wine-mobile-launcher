@@ -93,10 +93,20 @@ Kirigami.Page {
             const layers = applicationWindow().pageStack.layers
             if (layers && layers.depth > 0)
                 return
+            if (message === "Dossier réseau non accessible") {
+                launchMsg.visible = false
+                launchToast.showMessage(message, 4000)
+                return
+            }
             launchMsg.type = Kirigami.MessageType.Error
             launchMsg.text = message !== "" ? message : "Lancement impossible."
             launchMsg.visible = true
         }
+    }
+
+    ToastMessage {
+        id: launchToast
+        parent: root.Window.contentItem
     }
 
     ColumnLayout {
