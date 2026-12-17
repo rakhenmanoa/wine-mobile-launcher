@@ -193,6 +193,9 @@ private:
     // Vérification rapide (sans montage) de la disponibilité d'un dossier réseau.
     bool networkPathAvailable(const QString &path) const;
     void checkNetworkAvailability();
+    // Sonde TCP non bloquante de l'hôte (port SMB 445 ou NFS 2049).
+    void probeServer(const QString &host, int port);
+
     int findGameRow(const QString &gameId) const;
     // Exécute une commande privilégiée (root, sudo -n ou pkexec) et renvoie
     // le programme + arguments prêts à lancer ; renvoie false si impossible.
@@ -218,6 +221,9 @@ private:
     QSet<QString> m_pendingMountSources; // sources (//hôte/partage ou hôte:/export) en cours de montage
     QSet<QString> m_pendingUnmounts; // points de montage en cours de démontage
     mutable QHash<QString, QString> m_resolvedNetworkCache;
+    QHash<QString, bool> m_serverReachable; // « hôte:port » -> dernier état de connexion
+    QHash<QString, qint64> m_serverLastProbe; // « hôte:port » -> date de dernière sonde (ms)
+    QSet<QString> m_probingServers; // sondes TCP en cours
     QHash<QString, quint64> m_iconTokens; // id de jeu -> dernière extraction demandée
     QHash<QString, QProcess *> m_iconProcesses; // id de jeu -> wrestool en cours
 };

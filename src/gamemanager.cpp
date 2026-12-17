@@ -29,6 +29,7 @@
 #include <QStandardPaths>
 #include <QStringList>
 #include <QSysInfo>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QTimer>
@@ -224,6 +225,56 @@ bool localMountpointUsed(int index)
             return true;
     }
     return false;
+}
+
+struct NetworkTarget {
+    QString host;
+    int port = 445;
+};
+
+NetworkTarget targetFromMountSource(const QString &source)
+{
+    NetworkTarget target;
+    if (source.startsWith(QLatin1String("//"))) {
+        const int slash = source.indexOf(QLatin1Char('/'), 2);
+        target.host = slash > 2 ? source.mid(2, slash - 2) : source.mid(2);
+        target.port = 445;
+    } else if (source.contains(QLatin1Char(':'))) {
+        target.host = source.section(QLatin1Char(':'), 0, 0);
+        target.port = 2049;
+    }
+    return target;
+}
+
+NetworkTarget networkTargetForGame(const WineGame &game)
+{
+    QString path = game.exePath.trimmed();
+    if (path.startsWith(QLatin1String("\\\\")))
+        path = uncToUrl(path);
+    if (path.contains(QLatin1String("://"))) {
+        const QUrl url(path);
+        if (url.isValid() && !url.host().isEmpty()) {
+            return {url.host(), url.scheme().compare(QLatin1String("nfs"), Qt::CaseInsensitive) == 0
+                                   ? 2049 : 445};
+        }
+    }
+    if (path.startsWith(QLatin1String("/mnt/rp_local"))) {
+        for (const MountEntry &entry : readMounts()) {
+            if (!entry.mountPoint.startsWith(QLatin1String("/mnt/rp_local")))
+                continue;
+            if (path == entry.mountPoint || path.startsWith(entry.mountPoint + QLatin1Char('/'))) {
+                const NetworkTarget target = targetFromMountSource(entry.source);
+                if (!target.host.isEmpty())
+                    return target;
+                break;
+            }
+        }
+    }
+    if (!game.networkServer.trimmed().isEmpty()) {
+        return {game.networkServer.trimmed(),
+                game.networkType.compare(QLatin1String("nfs"), Qt::CaseInsensitive) == 0 ? 2049 : 445};
+    }
+    return {};
 }
 
 // Point de montage /mnt/rp_local… déjà monté pour cette source, ou vide.
@@ -2180,6 +2231,54 @@ bool GameManager::networkPathAvailable(const QString &path) const
     return false;
 }
 
+// Sonde TCP non bloquante : détecte un serveur débranché même si le montage
+// CIFS/NFS reste présent dans /proc/mounts (stat sur un montage mort peut
+// bloquer le noyau, on ne sonde donc que la connexion TCP).
+void GameManager::probeServer(const QString &host, int port)
+{
+    if (host.isEmpty())
+        return;
+    const QString key = host + QLatin1Char(':') + QString::number(port);
+    if (m_probingServers.contains(key))
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - m_serverLastProbe.value(key, 0) < 1500)
+        return;
+    m_probingServers.insert(key);
+    m_serverLastProbe.insert(key, now);
+
+    auto *sock = new QTcpSocket(this);
+    auto finished = std::make_shared<bool>(false);
+    auto finish = [this, sock, key, host, finished](bool ok) {
+        if (*finished)
+            return;
+        *finished = true;
+        sock->deleteLater();
+        m_probingServers.remove(key);
+        const bool had = m_serverReachable.contains(key);
+        const bool previous = m_serverReachable.value(key, true);
+        m_serverReachable.insert(key, ok);
+        if (!had || previous != ok) {
+            appendLog(QStringLiteral("Serveur réseau %1 %2.")
+                          .arg(host, ok ? QStringLiteral("joignable") : QStringLiteral("injoignable")));
+            QTimer::singleShot(0, this, [this]() { checkNetworkAvailability(); });
+        }
+    };
+    connect(sock, &QTcpSocket::connected, this, [sock, finish]() {
+        finish(true);
+        sock->abort();
+    });
+    connect(sock, &QTcpSocket::errorOccurred, this,
+            [finish](QAbstractSocket::SocketError) { finish(false); });
+    QTimer::singleShot(1200, sock, [sock, finish]() {
+        if (sock->state() != QAbstractSocket::UnconnectedState) {
+            sock->abort();
+            finish(false);
+        }
+    });
+    sock->connectToHost(host, port);
+}
+
 void GameManager::checkNetworkAvailability()
 {
     if (!m_model)
@@ -2187,7 +2286,20 @@ void GameManager::checkNetworkAvailability()
     const int count = m_model->rowCount();
     for (int i = 0; i < count; ++i) {
         const WineGame game = m_model->gameAt(i);
-        const bool available = !game.networkFiles || networkPathAvailable(game.exePath);
+        bool available = true;
+        if (game.networkFiles) {
+            const NetworkTarget target = networkTargetForGame(game);
+            if (!target.host.isEmpty()) {
+                const QString key = target.host + QLatin1Char(':') + QString::number(target.port);
+                probeServer(target.host, target.port);
+                if (m_serverReachable.contains(key) && !m_serverReachable.value(key))
+                    available = false;
+                else
+                    available = networkPathAvailable(game.exePath);
+            } else {
+                available = networkPathAvailable(game.exePath);
+            }
+        }
         m_model->setNetworkAvailable(i, available);
     }
 }
