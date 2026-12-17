@@ -28,10 +28,8 @@ Kirigami.ScrollablePage {
             width: Math.min(info.Window.width - Kirigami.Units.gridUnit * 2,
                             Kirigami.Units.gridUnit * 24)
             x: Math.max(Kirigami.Units.smallSpacing, (info.Window.width - width) / 2)
-            readonly property point btnPos: info.mapToItem(info.Window.contentItem, 0, 0)
             y: Math.max(Kirigami.Units.smallSpacing,
-                        Math.min(info.Window.height - height - Kirigami.Units.smallSpacing,
-                                 btnPos.y + info.height + Kirigami.Units.smallSpacing))
+                        info.Window.height - height - Kirigami.Units.largeSpacing * 2)
             padding: 0
             modal: false
             closePolicy: QQC2.Popup.CloseOnPressOutside | QQC2.Popup.CloseOnEscape
