@@ -351,6 +351,26 @@ QString shellQuote(const QString &value)
     return QLatin1Char('\'') + out + QLatin1Char('\'');
 }
 
+// Étiquette de fichier sway (id de jeu) assainie pour un nom de fichier.
+QString swaySafeTag(const QString &tag)
+{
+    QString safe = tag.trimmed();
+    safe.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")), QStringLiteral("_"));
+    return safe.isEmpty() ? QStringLiteral("default") : safe;
+}
+
+// Supprime les fichiers temporaires créés pour le lancement sway d'un jeu.
+void cleanupSwayFiles(const QString &tag)
+{
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (dir.isEmpty())
+        return;
+    const QString safe = swaySafeTag(tag);
+    QFile::remove(dir + QStringLiteral("/wml-sway-run-") + safe + QStringLiteral(".sh"));
+    QFile::remove(dir + QStringLiteral("/wml-sway-") + safe + QStringLiteral(".conf"));
+    QFile::remove(dir + QStringLiteral("/wml-game-ready-") + safe);
+}
+
 // Découpe une ligne d'arguments en respectant les guillemets simples/doubles
 // et les échappements par antislash (les espaces dans « ... » restent inclus).
 QStringList splitArguments(const QString &line)
@@ -1488,6 +1508,7 @@ void GameManager::launchGame(int row)
         m_processes.remove(game.id);
         m_model->setRunning(game.id, false);
         setGamepadGame(game.id, false);
+        cleanupSwayFiles(game.id);
         proc->deleteLater();
         if (!wasStarted)
             Q_EMIT gameLaunched(row, false, QStringLiteral("Impossible de démarrer le jeu."));
@@ -1507,6 +1528,7 @@ void GameManager::launchGame(int row)
             : QStringLiteral("code %1").arg(exitCode);
         appendLog(QStringLiteral("« ") + game.name + QStringLiteral(" » terminé (") + detail
                   + QStringLiteral(")."));
+        cleanupSwayFiles(game.id);
         proc->deleteLater();
     });
 
@@ -1525,7 +1547,7 @@ void GameManager::launchGame(int row)
     if (game.fullscreen) {
         ensureFullscreenWindowRules(false);
         const QString marker = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
-                               + QStringLiteral("/wml-game-ready-") + game.id;
+                               + QStringLiteral("/wml-game-ready-") + swaySafeTag(game.id);
         QFile::remove(marker);
         auto *timer = new QTimer(proc);
         timer->setInterval(500);
@@ -1571,8 +1593,7 @@ static bool wrapInSway(const QString &program, const QStringList &args,
         q.replace(QStringLiteral("'"), QStringLiteral("'\\''"));
         return QStringLiteral("'") + q + QStringLiteral("'");
     };
-    const QString safeTag = tag.isEmpty() ? QStringLiteral("default")
-                                          : QString(tag).replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_.-]")), QStringLiteral("_"));
+    const QString safeTag = swaySafeTag(tag);
     const QString scriptPath = dir + QStringLiteral("/wml-sway-run-") + safeTag + QStringLiteral(".sh");
     QFile script(scriptPath);
     if (!script.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
@@ -1628,6 +1649,7 @@ static bool wrapInSway(const QString &program, const QStringList &args,
     QFile conf(confPath);
     if (!conf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         error = QStringLiteral("impossible d'écrire ") + confPath;
+        QFile::remove(scriptPath);
         return false;
     }
     conf.write(QStringLiteral("xwayland enable\n"
