@@ -32,15 +32,19 @@ Kirigami.ScrollablePage {
             y: Math.max(Kirigami.Units.smallSpacing,
                         Math.min(info.Window.height - height - Kirigami.Units.smallSpacing,
                                  btnPos.y + info.height + Kirigami.Units.smallSpacing))
-            padding: Kirigami.Units.largeSpacing
+            padding: 0
             modal: false
             closePolicy: QQC2.Popup.CloseOnPressOutside | QQC2.Popup.CloseOnEscape
             contentItem: ColumnLayout {
                 width: infoPopup.availableWidth
-                spacing: Kirigami.Units.smallSpacing
+                spacing: 0
 
                 QQC2.Label {
                     Layout.fillWidth: true
+                    Layout.leftMargin: Kirigami.Units.largeSpacing
+                    Layout.rightMargin: Kirigami.Units.largeSpacing
+                    Layout.topMargin: Kirigami.Units.largeSpacing
+                    Layout.bottomMargin: Kirigami.Units.smallSpacing
                     wrapMode: Text.WordWrap
                     text: info.description
                 }
@@ -48,13 +52,11 @@ Kirigami.ScrollablePage {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 2
                     Layout.minimumHeight: 2
-                    radius: 1
                     color: Qt.rgba(0.5, 0.5, 0.5, 0.3)
 
                     Rectangle {
                         width: parent.width * Math.max(0, Math.min(1, info.gaugeValue))
                         height: parent.height
-                        radius: 1
                         color: Kirigami.Theme.highlightColor
                     }
                 }
