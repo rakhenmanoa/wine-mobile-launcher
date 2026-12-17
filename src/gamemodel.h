@@ -33,6 +33,9 @@ struct WineGame {
     bool fexStats = false;   // statistiques internes de FEX (FEX_PROFILESTATS), seulement utiles à MangoHud ; coûteuses
     int fpsLimit = 0;        // limiteur d'images par seconde (DXVK_FRAME_RATE), 0 = aucun
     bool networkFiles = false; // l'exécutable / le dossier du jeu sont sur un partage réseau
+    QString networkServer;     // serveur du partage (pour remonter / réafficher)
+    QString networkShare;      // partage (nom SMB ou export NFS)
+    QString networkType;       // « smb » ou « nfs »
     bool networkAvailable = true; // dossier réseau actuellement accessible (état volatil)
     qint64 lastPlayed = 0;
 };
@@ -66,6 +69,9 @@ public:
         FexStatsRole,
         FpsLimitRole,
         NetworkFilesRole,
+        NetworkServerRole,
+        NetworkShareRole,
+        NetworkTypeRole,
         NetworkAvailableRole,
         LastPlayedRole,
         RunningRole

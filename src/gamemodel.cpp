@@ -38,6 +38,9 @@ QVariant GameModel::data(const QModelIndex &index, int role) const
     case FexStatsRole:    return g.fexStats;
     case FpsLimitRole:    return g.fpsLimit;
     case NetworkFilesRole: return g.networkFiles;
+    case NetworkServerRole: return g.networkServer;
+    case NetworkShareRole: return g.networkShare;
+    case NetworkTypeRole: return g.networkType;
     case NetworkAvailableRole: return g.networkAvailable;
     case LastPlayedRole:  return g.lastPlayed;
     case RunningRole:     return m_runningIds.contains(g.id);
@@ -70,6 +73,9 @@ QHash<int, QByteArray> GameModel::roleNames() const
         {FexStatsRole,   "fexStats"},
         {FpsLimitRole,   "fpsLimit"},
         {NetworkFilesRole, "networkFiles"},
+        {NetworkServerRole, "networkServer"},
+        {NetworkShareRole, "networkShare"},
+        {NetworkTypeRole, "networkType"},
         {NetworkAvailableRole, "networkAvailable"},
         {LastPlayedRole, "lastPlayed"},
         {RunningRole,    "running"}
@@ -105,6 +111,9 @@ QVariantMap GameModel::get(int row) const
         {"fexStats", g.fexStats},
         {"fpsLimit", g.fpsLimit},
         {"networkFiles", g.networkFiles},
+        {"networkServer", g.networkServer},
+        {"networkShare", g.networkShare},
+        {"networkType", g.networkType},
         {"networkAvailable", g.networkAvailable},
         {"lastPlayed", g.lastPlayed},
         {"running",    m_runningIds.contains(g.id)}

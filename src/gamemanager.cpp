@@ -118,7 +118,7 @@ QStringList networkMountRoots()
 }
 
 // Tente de monter un emplacement réseau via gio (utilisateur, sans root).
-// Renvoie true si la commande réussit (ou si le montage existait déjà).
+// Renvoie true si la commande réussit.
 bool tryMountRemote(const QString &location)
 {
     if (location.isEmpty())
@@ -132,8 +132,9 @@ bool tryMountRemote(const QString &location)
         proc.waitForFinished(1000);
         return false;
     }
-    // « déjà monté » renvoie un code non nul mais le montage est disponible.
-    return true;
+    // « déjà monté » renvoie un code non nul mais le montage est disponible ;
+    // l'appelant vérifie ensuite les chemins candidats.
+    return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
 }
 
 // Chemins relatifs candidats à l'intérieur d'un montage réseau, selon le schéma.
@@ -173,19 +174,82 @@ QString uncToUrl(const QString &path)
     return QStringLiteral("smb://") + p;
 }
 
-// Hôtes découverts via Avahi pour un type de service donné (ex. _smb._tcp).
-void appendAvahiHosts(const QString &service, QStringList &hosts)
+// Échappe/sépare les octets encodés en octal (\040, \032…) de /proc/mounts et
+// des champs TXT Avahi.
+QString decodeEscapes(const QString &value)
 {
-    QProcess proc;
-    proc.start(QStringLiteral("avahi-browse"),
-               {QStringLiteral("-t"), QStringLiteral("-r"), service, QStringLiteral("-p")});
-    if (!proc.waitForStarted(3000))
-        return;
-    if (!proc.waitForFinished(3000)) {
-        proc.kill();
-        proc.waitForFinished(1000);
+    static const QRegularExpression oct(QStringLiteral("\\\\([0-7]{3})"));
+    QString result;
+    int last = 0;
+    QRegularExpressionMatchIterator it = oct.globalMatch(value);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        result += value.mid(last, m.capturedStart() - last);
+        result += QChar(m.captured(1).toInt(nullptr, 8));
+        last = m.capturedEnd();
     }
-    const QString output = QString::fromLocal8Bit(proc.readAllStandardOutput());
+    result += value.mid(last);
+    return result;
+}
+
+struct MountEntry {
+    QString source;
+    QString mountPoint;
+};
+
+// Lecture de la table des montages (rapide, sans stat réseau).
+QList<MountEntry> readMounts()
+{
+    QList<MountEntry> list;
+    QFile file(QStringLiteral("/proc/mounts"));
+    if (!file.open(QIODevice::ReadOnly))
+        return list;
+    const QString data = QString::fromLocal8Bit(file.readAll());
+    for (const QString &line : data.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const QStringList fields = line.split(QLatin1Char(' '));
+        if (fields.size() < 2)
+            continue;
+        list.append({decodeEscapes(fields.at(0)), decodeEscapes(fields.at(1))});
+    }
+    return list;
+}
+
+bool localMountpointUsed(int index)
+{
+    const QString path = QStringLiteral("/mnt/rp_local") + QString::number(index);
+    for (const MountEntry &entry : readMounts()) {
+        if (QDir::cleanPath(entry.mountPoint) == path)
+            return true;
+    }
+    return false;
+}
+
+// Point de montage /mnt/rp_local… déjà monté pour cette source, ou vide.
+QString findExistingMount(const QString &source)
+{
+    const QString wanted = QDir::cleanPath(source);
+    for (const MountEntry &entry : readMounts()) {
+        if (!entry.mountPoint.startsWith(QLatin1String("/mnt/rp_local")))
+            continue;
+        if (QDir::cleanPath(entry.source).compare(wanted, Qt::CaseInsensitive) == 0)
+            return entry.mountPoint;
+    }
+    return {};
+}
+
+bool mountHelperAvailable(const QString &kind)
+{
+    const QString name = kind == QLatin1String("smb") ? QStringLiteral("mount.cifs")
+                                                       : QStringLiteral("mount.nfs");
+    if (!QStandardPaths::findExecutable(name).isEmpty())
+        return true;
+    return QFileInfo::exists(QStringLiteral("/sbin/") + name)
+           || QFileInfo::exists(QStringLiteral("/usr/sbin/") + name);
+}
+
+// Hôtes découverts via Avahi pour un type de service donné (ex. _smb._tcp).
+void appendAvahiHostsFromOutput(const QString &output, QStringList &hosts)
+{
     for (const QString &line : output.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         if (!line.startsWith(QLatin1Char('=')))
             continue;
@@ -200,26 +264,89 @@ void appendAvahiHosts(const QString &service, QStringList &hosts)
     }
 }
 
+void appendAvahiHosts(const QString &service, QStringList &hosts)
+{
+    QProcess proc;
+    proc.start(QStringLiteral("avahi-browse"),
+               {QStringLiteral("-t"), QStringLiteral("-r"), service, QStringLiteral("-p")});
+    if (!proc.waitForStarted(3000))
+        return;
+    if (!proc.waitForFinished(3000)) {
+        proc.kill();
+        proc.waitForFinished(1000);
+    }
+    appendAvahiHostsFromOutput(QString::fromLocal8Bit(proc.readAllStandardOutput()), hosts);
+}
+
+void appendShare(QVariantList &shares, const QString &type, const QString &share)
+{
+    const QString cleaned = share.trimmed();
+    if (cleaned.isEmpty())
+        return;
+    for (const QVariant &v : shares) {
+        const QVariantMap m = v.toMap();
+        if (m.value(QStringLiteral("type")).toString() == type
+            && m.value(QStringLiteral("share")).toString() == cleaned)
+            return;
+    }
+    QVariantMap entry;
+    entry.insert(QStringLiteral("label"),
+                 (type == QLatin1String("smb") ? QStringLiteral("SMB · ") : QStringLiteral("NFS · "))
+                     + cleaned);
+    entry.insert(QStringLiteral("share"), cleaned);
+    entry.insert(QStringLiteral("type"), type);
+    shares.append(entry);
+}
+
+void appendSmbSharesFromOutput(const QString &output, QVariantList &shares)
+{
+    for (const QString &line : output.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        const QStringList fields = line.split(QLatin1Char('|'));
+        if (fields.size() < 2 || fields.at(0) != QLatin1String("Disk"))
+            continue;
+        const QString name = fields.at(1).trimmed();
+        if (name.isEmpty() || name.compare(QStringLiteral("IPC$"), Qt::CaseInsensitive) == 0)
+            continue;
+        appendShare(shares, QStringLiteral("smb"), name);
+    }
+}
+
+void appendNfsShowmountOutput(const QString &output, QVariantList &shares)
+{
+    const QStringList lines = output.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (int i = 1; i < lines.size(); ++i) { // la 1re ligne est l'en-tête
+        const QString path = lines.at(i).section(QLatin1Char(' '), 0, 0).trimmed();
+        if (path.startsWith(QLatin1Char('/')))
+            appendShare(shares, QStringLiteral("nfs"), path);
+    }
+}
+
+void appendNfsAvahiOutput(const QString &output, const QString &host, QVariantList &shares)
+{
+    for (const QString &line : output.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+        if (!line.startsWith(QLatin1Char('=')))
+            continue;
+        const QStringList fields = line.split(QLatin1Char(';'));
+        if (fields.size() < 7 || fields.at(6).trimmed() != host)
+            continue;
+        QString path;
+        if (fields.size() > 9) {
+            for (const QString &kv : decodeEscapes(fields.at(9)).split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
+                if (kv.startsWith(QLatin1String("path=")))
+                    path = kv.mid(5);
+            }
+        }
+        if (path.startsWith(QLatin1Char('/')))
+            appendShare(shares, QStringLiteral("nfs"), path);
+    }
+}
+
 // Échappe une chaîne pour usage entre guillemets simples dans /bin/sh.
 QString shellQuote(const QString &value)
 {
     QString out = value;
     out.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
     return QLatin1Char('\'') + out + QLatin1Char('\'');
-}
-
-// Vrai si /mnt/rp_local<N> est réellement monté. Un dossier existant mais
-// libre (non monté) est réutilisable.
-bool localMountpointUsed(int index)
-{
-    const QString path = QStringLiteral("/mnt/rp_local") + QString::number(index);
-    QFile mounts(QStringLiteral("/proc/mounts"));
-    if (mounts.open(QIODevice::ReadOnly)) {
-        const QString data = QString::fromLocal8Bit(mounts.readAll());
-        if (data.contains(QLatin1Char(' ') + path + QLatin1Char(' ')))
-            return true;
-    }
-    return false;
 }
 
 } // namespace
@@ -348,6 +475,9 @@ void GameManager::loadLibrary()
         game.fexStats = obj.value(QLatin1String("fexStats")).toBool();
         game.fpsLimit = qBound(0, obj.value(QLatin1String("fpsLimit")).toInt(), 240);
         game.networkFiles = obj.value(QLatin1String("networkFiles")).toBool();
+        game.networkServer = obj.value(QLatin1String("networkServer")).toString();
+        game.networkShare = obj.value(QLatin1String("networkShare")).toString();
+        game.networkType = obj.value(QLatin1String("networkType")).toString();
         game.lastPlayed = static_cast<qint64>(obj.value(QLatin1String("lastPlayed")).toDouble());
         // Migration du cache v2 : les icônes automatiques extraites avant le
         // passage à la grande variante sont re-extraites au démarrage (une
@@ -478,6 +608,9 @@ void GameManager::saveLibrary()
         obj.insert(QLatin1String("fexStats"), game.fexStats);
         obj.insert(QLatin1String("fpsLimit"), game.fpsLimit);
         obj.insert(QLatin1String("networkFiles"), game.networkFiles);
+        obj.insert(QLatin1String("networkServer"), game.networkServer);
+        obj.insert(QLatin1String("networkShare"), game.networkShare);
+        obj.insert(QLatin1String("networkType"), game.networkType);
         obj.insert(QLatin1String("lastPlayed"), double(game.lastPlayed));
         games.append(obj);
     }
@@ -908,7 +1041,9 @@ void GameManager::addGame(const QString &name, const QString &exePath, const QSt
                           bool fullscreen, bool gamepad, bool zink,
                           bool wayland, bool touchMouse, bool fsr, int maxHeight,
                           bool vibration, int motionMode, double motionSensitivity,
-                          bool fexStats, int fpsLimit, bool networkFiles)
+                          bool fexStats, int fpsLimit, bool networkFiles,
+                          const QString &networkServer, const QString &networkShare,
+                          const QString &networkType)
 {
     WineGame game;
     game.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -933,23 +1068,15 @@ void GameManager::addGame(const QString &name, const QString &exePath, const QSt
     game.fexStats = fexStats;
     game.fpsLimit = qBound(0, fpsLimit, 240);
     game.networkFiles = networkFiles;
-    // Icône automatique : si l'utilisateur n'a pas choisi d'image, tenter
-    // l'extraction depuis l'exécutable (sans effet hors .exe / hors icoutils).
-    if (game.iconPath.isEmpty()) {
-        QString iconError;
-        const QString icon = extractExeIcon(game, &iconError);
-        if (!icon.isEmpty()) {
-            game.iconPath = icon;
-            appendLog(QStringLiteral("Icône extraite de l'exécutable pour « ")
-                      + game.name + QStringLiteral(" »."));
-        } else if (!iconError.isEmpty()) {
-            appendLog(QStringLiteral("Pas d'icône pour « ") + game.name
-                      + QStringLiteral(" » (") + iconError + QStringLiteral(")."));
-        }
-    }
+    game.networkServer = networkServer.trimmed();
+    game.networkShare = networkShare.trimmed();
+    game.networkType = networkType.trimmed();
     m_model->addGame(game);
     saveLibrary();
     appendLog(QStringLiteral("Jeu ajouté : ") + game.name);
+    // Icône extraite en arrière-plan : l'interface reste réactive.
+    if (game.iconPath.isEmpty())
+        queueIconExtraction(game.id);
 }
 
 void GameManager::updateGame(int row, const QString &name, const QString &exePath,
@@ -958,7 +1085,9 @@ void GameManager::updateGame(int row, const QString &name, const QString &exePat
                              const QString &iconPath, bool mangohud, bool fullscreen,
                              bool gamepad, bool zink, bool wayland, bool touchMouse, bool fsr, int maxHeight,
                              bool vibration, int motionMode, double motionSensitivity,
-                             bool fexStats, int fpsLimit, bool networkFiles)
+                             bool fexStats, int fpsLimit, bool networkFiles,
+                             const QString &networkServer, const QString &networkShare,
+                             const QString &networkType)
 {
     if (row < 0 || row >= m_model->rowCount())
         return;
@@ -985,25 +1114,19 @@ void GameManager::updateGame(int row, const QString &name, const QString &exePat
     game.fexStats = fexStats;
     game.fpsLimit = qBound(0, fpsLimit, 240);
     game.networkFiles = networkFiles;
+    game.networkServer = networkServer.trimmed();
+    game.networkShare = networkShare.trimmed();
+    game.networkType = networkType.trimmed();
     // Icône automatique : extraction si aucune icône n'est définie, ou
     // re-extraction quand l'exécutable a changé et que l'icône actuelle est
     // celle du cache automatique — une image choisie manuellement reste.
-    if (game.iconPath.isEmpty()
-        || (previousExe != game.exePath && isAutoIconPath(game.iconPath))) {
-        QString iconError;
-        const QString icon = extractExeIcon(game, &iconError);
-        if (!icon.isEmpty()) {
-            game.iconPath = icon;
-            appendLog(QStringLiteral("Icône extraite de l'exécutable pour « ")
-                      + game.name + QStringLiteral(" »."));
-        } else if (game.iconPath.isEmpty() && !iconError.isEmpty()) {
-            appendLog(QStringLiteral("Pas d'icône pour « ") + game.name
-                      + QStringLiteral(" » (") + iconError + QStringLiteral(")."));
-        }
-    }
+    const bool needIcon = game.iconPath.isEmpty()
+        || (previousExe != game.exePath && isAutoIconPath(game.iconPath));
     m_model->updateGame(row, game);
     saveLibrary();
     appendLog(QStringLiteral("Jeu mis à jour : ") + game.name);
+    if (needIcon)
+        queueIconExtraction(game.id);
 }
 
 void GameManager::removeGame(int row)
@@ -1571,22 +1694,119 @@ void GameManager::refreshIcon(int row)
 {
     if (row < 0 || row >= m_model->rowCount())
         return;
-    WineGame game = m_model->gameAt(row);
-    QString iconError;
-    const QString icon = extractExeIcon(game, &iconError);
-    if (!icon.isEmpty()) {
-        game.iconPath = icon;
-        m_model->updateGame(row, game);
-        saveLibrary();
-        appendLog(QStringLiteral("Icône mise à jour depuis l'exécutable pour « ")
-                  + game.name + QStringLiteral(" »."));
-    } else {
-        appendLog(QStringLiteral("Aucune icône extraite pour « ") + game.name
-                  + QStringLiteral(" »")
-                  + (iconError.isEmpty() ? QStringLiteral(".")
-                                         : QStringLiteral(" (") + iconError
-                                               + QStringLiteral(").")));
+    queueIconExtraction(m_model->gameAt(row).id, true);
+}
+
+int GameManager::findGameRow(const QString &gameId) const
+{
+    if (!m_model)
+        return -1;
+    const auto &list = m_model->games();
+    for (int i = 0; i < list.size(); ++i) {
+        if (list.at(i).id == gameId)
+            return i;
     }
+    return -1;
+}
+
+// Extraction d'icône asynchrone : wrestool tourne dans un QProcess, puis l'ICO
+// est décodé et enregistré dans le cache ; le jeu est mis à jour par son id.
+void GameManager::queueIconExtraction(const QString &gameId, bool force)
+{
+    const int row = findGameRow(gameId);
+    if (row < 0)
+        return;
+    const WineGame game = m_model->gameAt(row);
+    const QString exe = resolveNetworkPath(game.exePath);
+    if (exe.isEmpty() || !exe.endsWith(QLatin1String(".exe"), Qt::CaseInsensitive))
+        return;
+    const QFileInfo exeInfo(exe);
+    if (!exeInfo.isFile()) {
+        appendLog(QStringLiteral("Pas d'icône pour « ") + game.name
+                  + QStringLiteral(" » (exécutable introuvable)."));
+        return;
+    }
+    const QString wrestool = QStandardPaths::findExecutable(QStringLiteral("wrestool"));
+    if (wrestool.isEmpty()) {
+        appendLog(QStringLiteral("Pas d'icône pour « ") + game.name
+                  + QStringLiteral(" » (wrestool introuvable, paquet icoutils)."));
+        return;
+    }
+    auto tempDir = std::make_shared<QTemporaryDir>();
+    if (!tempDir->isValid()) {
+        appendLog(QStringLiteral("Pas d'icône pour « ") + game.name
+                  + QStringLiteral(" » (dossier temporaire indisponible)."));
+        return;
+    }
+    auto *proc = new QProcess(this);
+    proc->setProgram(wrestool);
+    proc->setArguments({QStringLiteral("-x"), QStringLiteral("--type=14"),
+                        QStringLiteral("--output"), tempDir->path(),
+                        exeInfo.absoluteFilePath()});
+    connect(proc, &QProcess::finished, this,
+            [this, proc, tempDir, gameId, force](int, QProcess::ExitStatus status) {
+                proc->deleteLater();
+                const int r = findGameRow(gameId);
+                if (r < 0)
+                    return;
+                WineGame g = m_model->gameAt(r);
+                if (!force && !(g.iconPath.isEmpty() || isAutoIconPath(g.iconPath)))
+                    return;
+                const QFileInfoList entries =
+                    QDir(tempDir->path()).entryInfoList({QStringLiteral("*.ico*")}, QDir::Files);
+                QFileInfo best;
+                for (const QFileInfo &entry : entries) {
+                    if (best.filePath().isEmpty() || entry.size() > best.size())
+                        best = entry;
+                }
+                if (status != QProcess::NormalExit || !best.isFile())
+                    return;
+                QImageReader reader(best.absoluteFilePath());
+                QImage image;
+                const int frames = reader.imageCount();
+                if (frames > 1) {
+                    QImage largest;
+                    for (int i = 0; i < frames; ++i) {
+                        if (!reader.jumpToImage(i))
+                            break;
+                        const QImage frame = reader.read();
+                        if (frame.isNull())
+                            break;
+                        if (frame.width() * frame.height() > largest.width() * largest.height())
+                            largest = frame;
+                    }
+                    image = largest;
+                } else {
+                    image = reader.read();
+                }
+                if (image.isNull())
+                    return;
+                if (image.width() > 256 || image.height() > 256)
+                    image = image.scaled(256, 256, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                const QString cache = iconCacheDir();
+                if (!QDir().mkpath(cache))
+                    return;
+                const QString pngPath = cache + QLatin1Char('/') + g.id + QStringLiteral(".png");
+                if (!image.save(pngPath, "PNG"))
+                    return;
+                g.iconPath = pngPath;
+                m_model->updateGame(r, g);
+                saveLibrary();
+                appendLog(QStringLiteral("Icône extraite de l'exécutable pour « ")
+                          + g.name + QStringLiteral(" »."));
+            });
+    connect(proc, &QProcess::errorOccurred, this,
+            [this, proc, gameId, force](QProcess::ProcessError error) {
+                if (error != QProcess::FailedToStart)
+                    return;
+                proc->deleteLater();
+                const int r = findGameRow(gameId);
+                if (r >= 0)
+                    appendLog(QStringLiteral("Pas d'icône pour « ")
+                              + m_model->gameAt(r).name
+                              + QStringLiteral(" » (wrestool n'a pas pu démarrer)."));
+            });
+    proc->start();
 }
 
 void GameManager::createPrefix(const QString &prefixPath)
@@ -1667,61 +1887,74 @@ bool GameManager::networkPathAvailable(const QString &path) const
         return false;
     if (input.startsWith(QLatin1String("\\\\")))
         input = uncToUrl(input);
-    // Chemin local (y compris /mnt/rp_localN monté) : présence du fichier.
-    if (QFileInfo::exists(input))
-        return true;
-    if (!input.contains(QLatin1String("://")))
-        return false;
+
+    // Chemin local : s'il est sous /mnt/rp_localN, le point de montage doit être
+    // réellement monté (sinon le dossier vide existe toujours).
+    if (!input.contains(QLatin1String("://"))) {
+        static const QRegularExpression localRe(QStringLiteral("^(/mnt/rp_local\\d+)(/.*)?$"));
+        const QRegularExpressionMatch m = localRe.match(input);
+        if (m.hasMatch()) {
+            bool mounted = false;
+            for (const MountEntry &entry : readMounts()) {
+                if (QDir::cleanPath(entry.mountPoint) == QDir::cleanPath(m.captured(1))) {
+                    mounted = true;
+                    break;
+                }
+            }
+            if (!mounted)
+                return false;
+            // Ne pas stat le montage réseau (peut bloquer si le serveur ne répond
+            // plus) : sa présence dans /proc/mounts suffit.
+            return true;
+        }
+        return QFileInfo::exists(input);
+    }
+
     const QUrl url(input);
     if (!url.isValid() || url.scheme().isEmpty() || url.isLocalFile())
         return false;
-    const QStringList cands = candidateRelativePaths(url);
-    // Montages utilisateur (gvfs, kio-fuse).
+    const QString host = url.host();
+    const QStringList segs = url.path().split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    const QString share = segs.isEmpty() ? QString() : segs.first();
+    const bool isSmb = url.scheme().compare(QLatin1String("smb"), Qt::CaseInsensitive) == 0;
+
+    // Montages /mnt/rp_localN : comparer la source à l'hôte/partage.
+    for (const MountEntry &entry : readMounts()) {
+        if (!entry.mountPoint.startsWith(QLatin1String("/mnt/rp_local")))
+            continue;
+        const QString source = entry.source;
+        if (isSmb) {
+            if (host.isEmpty() || share.isEmpty())
+                continue;
+            if (source.compare(QStringLiteral("//") + host + QLatin1Char('/') + share,
+                               Qt::CaseInsensitive) != 0)
+                continue;
+            return true;
+        } else if (url.scheme().compare(QLatin1String("nfs"), Qt::CaseInsensitive) == 0) {
+            if (source.compare(host + QLatin1Char(':') + url.path(), Qt::CaseInsensitive) != 0)
+                continue;
+            return true;
+        }
+    }
+
+    // Montages utilisateur (gvfs, kio-fuse) : vérifier le nom du montage
+    // (server=…, share=…) avant de considérer le partage disponible, sans
+    // stat réseau bloquant.
     for (const QString &root : networkMountRoots()) {
         QDir rootDir(root);
         if (!rootDir.exists())
             continue;
         const QFileInfoList mounts = rootDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
         for (const QFileInfo &mi : mounts) {
-            for (const QString &cand : cands) {
-                if (QFileInfo::exists(mi.absoluteFilePath() + cand))
-                    return true;
-            }
-        }
-        for (const QString &cand : cands) {
-            if (QFileInfo::exists(root + cand))
+            const QString name = mi.fileName();
+            if (!name.contains(QLatin1String("server=") + host, Qt::CaseInsensitive)
+                && !name.contains(host, Qt::CaseInsensitive))
+                continue;
+            if (isSmb && !share.isEmpty()
+                && !name.contains(QLatin1String("share=") + share, Qt::CaseInsensitive))
+                continue;
+            if (mi.exists())
                 return true;
-        }
-    }
-    // Montages /mnt/rp_localN : comparer la source (/proc/mounts) à l'hôte.
-    const QString host = url.host();
-    const QStringList segs = url.path().split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    const QString share = segs.isEmpty() ? QString() : segs.first();
-    QFile mountsFile(QStringLiteral("/proc/mounts"));
-    if (mountsFile.open(QIODevice::ReadOnly)) {
-        const QString data = QString::fromLocal8Bit(mountsFile.readAll());
-        for (const QString &line : data.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            const QStringList fields = line.split(QLatin1Char(' '));
-            if (fields.size() < 2 || !fields.at(1).startsWith(QLatin1String("/mnt/rp_local")))
-                continue;
-            const QString source = fields.at(0);
-            const QString mountPoint = fields.at(1);
-            if (host.isEmpty() || !source.contains(host, Qt::CaseInsensitive))
-                continue;
-            if (url.scheme().compare(QLatin1String("smb"), Qt::CaseInsensitive) == 0) {
-                if (share.isEmpty() || !source.contains(share, Qt::CaseInsensitive))
-                    continue;
-                QString rel;
-                for (int i = 1; i < segs.size(); ++i)
-                    rel += QLatin1Char('/') + segs.at(i);
-                if (QFileInfo::exists(mountPoint + rel))
-                    return true;
-            } else if (url.scheme().compare(QLatin1String("nfs"), Qt::CaseInsensitive) == 0) {
-                if (!source.contains(url.path(), Qt::CaseInsensitive))
-                    continue;
-                if (QFileInfo::exists(mountPoint))
-                    return true;
-            }
         }
     }
     return false;
@@ -1748,14 +1981,56 @@ QStringList GameManager::discoverNetworkServers() const
     return hosts;
 }
 
+void GameManager::refreshNetworkServers()
+{
+    struct State {
+        QStringList hosts;
+        int pending = 2;
+    };
+    auto state = std::make_shared<State>();
+    auto launch = [this, state](const QString &service) {
+        auto *proc = new QProcess(this);
+        proc->start(QStringLiteral("avahi-browse"),
+                    {QStringLiteral("-t"), QStringLiteral("-r"), service, QStringLiteral("-p")});
+        auto done = [this, proc, state, service]() {
+            appendAvahiHostsFromOutput(QString::fromLocal8Bit(proc->readAllStandardOutput()), state->hosts);
+            proc->deleteLater();
+            if (--state->pending == 0) {
+                state->hosts.sort();
+                Q_EMIT networkServersChanged(state->hosts);
+            }
+        };
+        connect(proc, &QProcess::finished, this,
+                [this, proc, done](int, QProcess::ExitStatus) { done(); });
+        connect(proc, &QProcess::errorOccurred, this,
+                [this, proc, done](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) {
+                proc->deleteLater();
+                done();
+            }
+        });
+        QTimer::singleShot(3500, proc, [proc, done]() {
+            if (proc->state() != QProcess::NotRunning) {
+                proc->kill();
+                proc->waitForFinished(200);
+            }
+            // « done » est aussi appelé par finished/errorOccurred ; éviter le
+            // double comptage en marquant le processus.
+        });
+    };
+    // Un seul timer par processus pourrait compter deux fois si finished arrive
+    // après le kill ; on s'appuie sur finished/errorOccurred uniquement, et le
+    // timer tue seulement le processus (finished sera émis après le kill).
+    launch(QStringLiteral("_smb._tcp"));
+    launch(QStringLiteral("_nfs._tcp"));
+}
+
 QVariantList GameManager::discoverNetworkShares(const QString &server) const
 {
     QVariantList shares;
     const QString host = server.trimmed();
     if (host.isEmpty())
         return shares;
-
-    // SMB : smbclient -L //hôte -N -g (lignes « Disk|nom|commentaire »).
     {
         QProcess proc;
         proc.start(QStringLiteral("smbclient"),
@@ -1766,24 +2041,9 @@ QVariantList GameManager::discoverNetworkShares(const QString &server) const
                 proc.kill();
                 proc.waitForFinished(1000);
             }
-            const QString out = QString::fromLocal8Bit(proc.readAllStandardOutput());
-            for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-                const QStringList fields = line.split(QLatin1Char('|'));
-                if (fields.size() < 2 || fields.at(0) != QLatin1String("Disk"))
-                    continue;
-                const QString name = fields.at(1).trimmed();
-                if (name.isEmpty() || name.compare(QStringLiteral("IPC$"), Qt::CaseInsensitive) == 0)
-                    continue;
-                QVariantMap entry;
-                entry.insert(QStringLiteral("label"), QStringLiteral("SMB · ") + name);
-                entry.insert(QStringLiteral("share"), name);
-                entry.insert(QStringLiteral("type"), QStringLiteral("smb"));
-                shares.append(entry);
-            }
+            appendSmbSharesFromOutput(QString::fromLocal8Bit(proc.readAllStandardOutput()), shares);
         }
     }
-
-    // NFS : showmount -e hôte (une ligne « /chemin  … » par export).
     {
         QProcess proc;
         proc.start(QStringLiteral("showmount"), {QStringLiteral("-e"), host});
@@ -1792,31 +2052,9 @@ QVariantList GameManager::discoverNetworkShares(const QString &server) const
                 proc.kill();
                 proc.waitForFinished(1000);
             }
-            const QString out = QString::fromLocal8Bit(proc.readAllStandardOutput());
-            const QStringList lines = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-            for (int i = 1; i < lines.size(); ++i) { // la 1re ligne est l'en-tête
-                const QString path = lines.at(i).section(QLatin1Char(' '), 0, 0).trimmed();
-                if (!path.startsWith(QLatin1Char('/')))
-                    continue;
-                bool exists = false;
-                for (const QVariant &v : shares) {
-                    const QVariantMap m = v.toMap();
-                    if (m.value(QStringLiteral("type")).toString() == QLatin1String("nfs")
-                        && m.value(QStringLiteral("share")).toString() == path)
-                        exists = true;
-                }
-                if (exists)
-                    continue;
-                QVariantMap entry;
-                entry.insert(QStringLiteral("label"), QStringLiteral("NFS · ") + path);
-                entry.insert(QStringLiteral("share"), path);
-                entry.insert(QStringLiteral("type"), QStringLiteral("nfs"));
-                shares.append(entry);
-            }
+            appendNfsShowmountOutput(QString::fromLocal8Bit(proc.readAllStandardOutput()), shares);
         }
     }
-
-    // Repli NFS via Avahi (_nfs._tcp) : le chemin est dans le champ TXT.
     if (shares.isEmpty()) {
         QProcess proc;
         proc.start(QStringLiteral("avahi-browse"),
@@ -1826,94 +2064,210 @@ QVariantList GameManager::discoverNetworkShares(const QString &server) const
                 proc.kill();
                 proc.waitForFinished(1000);
             }
-            const QString out = QString::fromLocal8Bit(proc.readAllStandardOutput());
-            for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-                if (!line.startsWith(QLatin1Char('=')))
-                    continue;
-                const QStringList fields = line.split(QLatin1Char(';'));
-                if (fields.size() < 7 || fields.at(6).trimmed() != host)
-                    continue;
-                QString path;
-                if (fields.size() > 9) {
-                    for (const QString &kv : fields.at(9).split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
-                        if (kv.startsWith(QLatin1String("path=")))
-                            path = kv.mid(5);
-                    }
-                }
-                if (!path.startsWith(QLatin1Char('/')))
-                    continue;
-                bool exists = false;
-                for (const QVariant &v : shares) {
-                    const QVariantMap m = v.toMap();
-                    if (m.value(QStringLiteral("type")).toString() == QLatin1String("nfs")
-                        && m.value(QStringLiteral("share")).toString() == path)
-                        exists = true;
-                }
-                if (exists)
-                    continue;
-                QVariantMap entry;
-                entry.insert(QStringLiteral("label"), QStringLiteral("NFS · ") + path);
-                entry.insert(QStringLiteral("share"), path);
-                entry.insert(QStringLiteral("type"), QStringLiteral("nfs"));
-                shares.append(entry);
-            }
+            appendNfsAvahiOutput(QString::fromLocal8Bit(proc.readAllStandardOutput()), host, shares);
         }
     }
     return shares;
 }
 
+void GameManager::refreshNetworkShares(const QString &server)
+{
+    const QString host = server.trimmed();
+    if (host.isEmpty()) {
+        Q_EMIT networkSharesChanged(host, {});
+        return;
+    }
+    struct State {
+        QVariantList shares;
+        QString host;
+        int pending = 2;
+        bool nfsDone = false;
+    };
+    auto state = std::make_shared<State>();
+    state->host = host;
+
+    auto finish = [this, state]() {
+        if (--state->pending > 0)
+            return;
+        if (state->shares.isEmpty()) {
+            // Repli Avahi NFS si rien trouvé.
+            auto *proc = new QProcess(this);
+            proc->start(QStringLiteral("avahi-browse"),
+                        {QStringLiteral("-t"), QStringLiteral("-r"),
+                         QStringLiteral("_nfs._tcp"), QStringLiteral("-p")});
+            auto done = [this, proc, state]() {
+                appendNfsAvahiOutput(QString::fromLocal8Bit(proc->readAllStandardOutput()),
+                                     state->host, state->shares);
+                proc->deleteLater();
+                Q_EMIT networkSharesChanged(state->host, state->shares);
+            };
+            connect(proc, &QProcess::finished, this, [done](int, QProcess::ExitStatus) { done(); });
+            connect(proc, &QProcess::errorOccurred, this,
+                    [proc, done](QProcess::ProcessError error) {
+                if (error == QProcess::FailedToStart) {
+                    proc->deleteLater();
+                    done();
+                }
+            });
+            QTimer::singleShot(3000, proc, [proc]() {
+                if (proc->state() != QProcess::NotRunning)
+                    proc->kill();
+            });
+            return;
+        }
+        Q_EMIT networkSharesChanged(state->host, state->shares);
+    };
+
+    // SMB
+    {
+        auto *proc = new QProcess(this);
+        proc->start(QStringLiteral("smbclient"),
+                    {QStringLiteral("-L"), QStringLiteral("//") + host,
+                     QStringLiteral("-N"), QStringLiteral("-g")});
+        auto done = [this, proc, state, finish]() {
+            appendSmbSharesFromOutput(QString::fromLocal8Bit(proc->readAllStandardOutput()), state->shares);
+            proc->deleteLater();
+            finish();
+        };
+        connect(proc, &QProcess::finished, this, [done](int, QProcess::ExitStatus) { done(); });
+        connect(proc, &QProcess::errorOccurred, this,
+                [proc, done](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) {
+                proc->deleteLater();
+                done();
+            }
+        });
+        QTimer::singleShot(4000, proc, [proc]() {
+            if (proc->state() != QProcess::NotRunning)
+                proc->kill();
+        });
+    }
+    // NFS showmount
+    {
+        auto *proc = new QProcess(this);
+        proc->start(QStringLiteral("showmount"), {QStringLiteral("-e"), host});
+        auto done = [this, proc, state, finish]() {
+            appendNfsShowmountOutput(QString::fromLocal8Bit(proc->readAllStandardOutput()), state->shares);
+            state->nfsDone = true;
+            proc->deleteLater();
+            finish();
+        };
+        connect(proc, &QProcess::finished, this, [done](int, QProcess::ExitStatus) { done(); });
+        connect(proc, &QProcess::errorOccurred, this,
+                [proc, done](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart) {
+                proc->deleteLater();
+                done();
+            }
+        });
+        QTimer::singleShot(4000, proc, [proc]() {
+            if (proc->state() != QProcess::NotRunning)
+                proc->kill();
+        });
+    }
+}
+
+bool GameManager::privilegedCommand(const QString &script, QString &program,
+                                    QStringList &arguments) const
+{
+    if (geteuid() == 0) {
+        program = QStringLiteral("/bin/sh");
+        arguments = {QStringLiteral("-c"), script};
+        return true;
+    }
+    const QString sudo = QStandardPaths::findExecutable(QStringLiteral("sudo"));
+    const QString pkexec = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
+    if (!sudo.isEmpty() && QProcess::execute(sudo, {QStringLiteral("-n"), QStringLiteral("true")}) == 0) {
+        program = sudo;
+        arguments = {QStringLiteral("-n"), QStringLiteral("/bin/sh"), QStringLiteral("-c"), script};
+        return true;
+    }
+    if (!pkexec.isEmpty()) {
+        program = pkexec;
+        arguments = {QStringLiteral("/bin/sh"), QStringLiteral("-c"), script};
+        return true;
+    }
+    return false;
+}
+
 void GameManager::mountNetworkShare(const QString &server, const QString &share,
-                                    const QString &type)
+                                    const QString &type, const QString &user,
+                                    const QString &password)
 {
     const QString host = server.trimmed();
     const QString remote = share.trimmed();
     const QString kind = type.trimmed().toLower();
-    if (host.isEmpty() || remote.isEmpty() || (kind != QLatin1String("smb") && kind != QLatin1String("nfs"))) {
+    if (host.isEmpty() || remote.isEmpty()
+        || (kind != QLatin1String("smb") && kind != QLatin1String("nfs"))) {
         Q_EMIT networkShareMounted(host, remote, false, QString(),
                                    QStringLiteral("Serveur ou dossier partagé invalide."));
         return;
     }
+    if (!mountHelperAvailable(kind)) {
+        const QString msg = kind == QLatin1String("smb")
+            ? QStringLiteral("Montage SMB impossible : mount.cifs absent (installez cifs-utils).")
+            : QStringLiteral("Montage NFS impossible : mount.nfs absent (installez nfs-utils).");
+        appendLog(msg);
+        Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+        return;
+    }
+
+    const QString spec = kind == QLatin1String("smb")
+        ? QStringLiteral("//") + host + QLatin1Char('/') + remote
+        : host + QLatin1Char(':') + remote;
+
+    // Même partage déjà monté : on réutilise son point de montage.
+    const QString existing = findExistingMount(spec);
+    if (!existing.isEmpty()) {
+        appendLog(QStringLiteral("Partage déjà monté : %1 → %2").arg(spec, existing));
+        Q_EMIT networkShareMounted(host, remote, true, existing,
+                                   QStringLiteral("Partage déjà monté dans %1.").arg(existing));
+        return;
+    }
 
     int index = 0;
-    while (localMountpointUsed(index))
-        ++index;
-    const QString mountPoint = QStringLiteral("/mnt/rp_local") + QString::number(index);
+    QString mountPoint;
+    do {
+        mountPoint = QStringLiteral("/mnt/rp_local") + QString::number(index++);
+    } while (localMountpointUsed(index - 1) || m_pendingMounts.contains(mountPoint));
+    m_pendingMounts.insert(mountPoint);
 
-    QString mountCommand;
+    QString script;
     if (kind == QLatin1String("smb")) {
-        const QString spec = QStringLiteral("//") + host + QLatin1Char('/') + remote;
-        const QString options = QStringLiteral("guest,iocharset=utf8,uid=%1,gid=%2")
-                                    .arg(getuid()).arg(getgid());
-        mountCommand = QStringLiteral("mount -t cifs %1 %2 -o %3")
-                           .arg(shellQuote(spec), shellQuote(mountPoint), shellQuote(options));
+        QString opts = QStringLiteral("iocharset=utf8,uid=%1,gid=%2")
+                           .arg(getuid()).arg(getgid());
+        const QString u = user.trimmed();
+        if (u.isEmpty()) {
+            opts = QStringLiteral("guest,") + opts;
+        } else {
+            opts = QStringLiteral("username=%1,password=%2,").arg(u, password) + opts;
+        }
+        // Deux tentatives de protocole (SMB 3.0 puis 2.1).
+        const QString mk = QStringLiteral("mkdir -p %1").arg(shellQuote(mountPoint));
+        const QString try30 = QStringLiteral("mount -t cifs %1 %2 -o %3")
+                                  .arg(shellQuote(spec), shellQuote(mountPoint),
+                                       shellQuote(opts + QStringLiteral(",vers=3.0")));
+        const QString try21 = QStringLiteral("mount -t cifs %1 %2 -o %3")
+                                  .arg(shellQuote(spec), shellQuote(mountPoint),
+                                       shellQuote(opts + QStringLiteral(",vers=2.1")));
+        script = QStringLiteral("%1 && (%2 || %3) || { rmdir %4 2>/dev/null; exit 1; }")
+                     .arg(mk, try30, try21, shellQuote(mountPoint));
     } else {
-        const QString spec = host + QLatin1Char(':') + remote;
-        mountCommand = QStringLiteral("mount -t nfs %1 %2")
-                           .arg(shellQuote(spec), shellQuote(mountPoint));
+        const QString mk = QStringLiteral("mkdir -p %1").arg(shellQuote(mountPoint));
+        const QString mnt = QStringLiteral("mount -t nfs %1 %2")
+                                .arg(shellQuote(spec), shellQuote(mountPoint));
+        script = QStringLiteral("%1 && %2 || { rmdir %3 2>/dev/null; exit 1; }")
+                     .arg(mk, mnt, shellQuote(mountPoint));
     }
-    const QString script = QStringLiteral("mkdir -p %1 && %2")
-                               .arg(shellQuote(mountPoint), mountCommand);
 
-    // Sans root, on passe par sudo -n puis pkexec (invite polkit graphique).
     QString program;
     QStringList arguments;
-    if (geteuid() == 0) {
-        program = QStringLiteral("/bin/sh");
-        arguments = {QStringLiteral("-c"), script};
-    } else {
-        const QString sudo = QStandardPaths::findExecutable(QStringLiteral("sudo"));
-        const QString pkexec = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
-        if (!sudo.isEmpty() && QProcess::execute(sudo, {QStringLiteral("-n"), QStringLiteral("true")}) == 0) {
-            program = sudo;
-            arguments = {QStringLiteral("-n"), QStringLiteral("/bin/sh"), QStringLiteral("-c"), script};
-        } else if (!pkexec.isEmpty()) {
-            program = pkexec;
-            arguments = {QStringLiteral("/bin/sh"), QStringLiteral("-c"), script};
-        } else {
-            Q_EMIT networkShareMounted(host, remote, false, QString(),
-                                       QStringLiteral("Montage impossible : ni sudo ni pkexec disponible."));
-            return;
-        }
+    if (!privilegedCommand(script, program, arguments)) {
+        m_pendingMounts.remove(mountPoint);
+        const QString msg = QStringLiteral("Montage impossible : ni sudo ni pkexec disponible.");
+        appendLog(msg);
+        Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
+        return;
     }
 
     auto *proc = new QProcess(this);
@@ -1922,7 +2276,17 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
             [this, proc, host, remote, mountPoint](int exitCode, QProcess::ExitStatus status) {
                 const QString output = QString::fromLocal8Bit(proc->readAll()).trimmed();
                 proc->deleteLater();
-                const bool ok = (status == QProcess::NormalExit && exitCode == 0);
+                m_pendingMounts.remove(mountPoint);
+                bool ok = (status == QProcess::NormalExit && exitCode == 0);
+                if (ok) {
+                    ok = false;
+                    for (const MountEntry &entry : readMounts()) {
+                        if (QDir::cleanPath(entry.mountPoint) == mountPoint) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
                 if (ok) {
                     appendLog(QStringLiteral("Partage réseau monté : %1:%2 → %3")
                                   .arg(host, remote, mountPoint));
@@ -1937,15 +2301,77 @@ void GameManager::mountNetworkShare(const QString &server, const QString &share,
                 }
             });
     connect(proc, &QProcess::errorOccurred, this,
-            [this, proc, host, remote](QProcess::ProcessError error) {
+            [this, proc, host, remote, mountPoint](QProcess::ProcessError error) {
                 if (error != QProcess::FailedToStart)
                     return;
                 proc->deleteLater();
+                m_pendingMounts.remove(mountPoint);
                 const QString msg = QStringLiteral("Impossible de démarrer la commande de montage.");
                 appendLog(msg);
                 Q_EMIT networkShareMounted(host, remote, false, QString(), msg);
             });
-    appendLog(QStringLiteral("Montage de %1:%2 dans %3…").arg(host, remote, mountPoint));
+    appendLog(QStringLiteral("Montage de %1 dans %2…").arg(spec, mountPoint));
+    proc->start(program, arguments);
+}
+
+void GameManager::unmountNetworkMount(const QString &mountPoint)
+{
+    const QString mp = QDir::cleanPath(mountPoint.trimmed());
+    if (!mp.startsWith(QLatin1String("/mnt/rp_local"))) {
+        Q_EMIT networkShareUnmounted(mp, false,
+                                     QStringLiteral("Point de montage invalide."));
+        return;
+    }
+    bool mounted = false;
+    for (const MountEntry &entry : readMounts()) {
+        if (QDir::cleanPath(entry.mountPoint) == mp) {
+            mounted = true;
+            break;
+        }
+    }
+    if (!mounted) {
+        Q_EMIT networkShareUnmounted(mp, false,
+                                     QStringLiteral("Ce point de montage n'est pas monté."));
+        return;
+    }
+    const QString script = QStringLiteral("umount %1 && rmdir %1 2>/dev/null")
+                               .arg(shellQuote(mp));
+    QString program;
+    QStringList arguments;
+    if (!privilegedCommand(script, program, arguments)) {
+        Q_EMIT networkShareUnmounted(mp, false,
+                                     QStringLiteral("Démontage impossible : ni sudo ni pkexec disponible."));
+        return;
+    }
+    auto *proc = new QProcess(this);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+    connect(proc, &QProcess::finished, this,
+            [this, proc, mp](int exitCode, QProcess::ExitStatus status) {
+                const QString output = QString::fromLocal8Bit(proc->readAll()).trimmed();
+                proc->deleteLater();
+                const bool ok = (status == QProcess::NormalExit && exitCode == 0);
+                if (ok) {
+                    m_resolvedNetworkCache.clear();
+                    appendLog(QStringLiteral("Partage démonté : ") + mp);
+                    Q_EMIT networkShareUnmounted(mp, true,
+                                                 QStringLiteral("Partage démonté de %1.").arg(mp));
+                } else {
+                    const QString msg = output.isEmpty()
+                        ? QStringLiteral("Échec du démontage (code %1).").arg(exitCode)
+                        : output;
+                    appendLog(QStringLiteral("Échec du démontage de %1 : %2").arg(mp, msg));
+                    Q_EMIT networkShareUnmounted(mp, false, msg);
+                }
+            });
+    connect(proc, &QProcess::errorOccurred, this,
+            [this, proc, mp](QProcess::ProcessError error) {
+                if (error != QProcess::FailedToStart)
+                    return;
+                proc->deleteLater();
+                Q_EMIT networkShareUnmounted(mp, false,
+                                             QStringLiteral("Impossible de démarrer la commande de démontage."));
+            });
+    appendLog(QStringLiteral("Démontage de %1…").arg(mp));
     proc->start(program, arguments);
 }
 
@@ -1967,40 +2393,54 @@ QString GameManager::resolveNetworkPath(const QString &path) const
     if (!url.isValid() || url.scheme().isEmpty() || url.isLocalFile())
         return path.trimmed();
 
-    // Tenter le montage automatique (l'emplacement et son parent).
-    tryMountRemote(url.toString());
-    QUrl parentUrl = url;
-    if (!parentUrl.path().isEmpty() && parentUrl.path() != QLatin1String("/")) {
-        QString p = parentUrl.path();
-        const int idx = p.lastIndexOf(QLatin1Char('/'));
-        if (idx > 0)
-            p = p.left(idx);
-        else
-            p = QStringLiteral("/");
-        parentUrl.setPath(p);
-        tryMountRemote(parentUrl.toString());
-    }
+    const QString cached = m_resolvedNetworkCache.value(input);
+    if (!cached.isEmpty() && QFileInfo::exists(cached))
+        return cached;
 
     const QStringList cands = candidateRelativePaths(url);
-    for (const QString &root : networkMountRoots()) {
-        QDir rootDir(root);
-        if (!rootDir.exists())
-            continue;
-        // Les sous-dossiers directs de la racine sont des points de montage.
-        const QFileInfoList mounts = rootDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
-        for (const QFileInfo &mountInfo : mounts) {
+    auto findResolved = [&cands]() -> QString {
+        for (const QString &root : networkMountRoots()) {
+            QDir rootDir(root);
+            if (!rootDir.exists())
+                continue;
+            const QFileInfoList mounts = rootDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+            for (const QFileInfo &mountInfo : mounts) {
+                for (const QString &cand : cands) {
+                    const QString candidate = mountInfo.absoluteFilePath() + cand;
+                    if (QFileInfo::exists(candidate))
+                        return candidate;
+                }
+            }
             for (const QString &cand : cands) {
-                const QString candidate = mountInfo.absoluteFilePath() + cand;
+                const QString candidate = root + cand;
                 if (QFileInfo::exists(candidate))
                     return candidate;
             }
         }
-        // Certains montages sont directement à la racine.
-        for (const QString &cand : cands) {
-            const QString candidate = root + cand;
-            if (QFileInfo::exists(candidate))
-                return candidate;
+        return {};
+    };
+
+    // Chercher d'abord un montage déjà présent (évite un appel gio bloquant).
+    QString resolved = findResolved();
+    if (resolved.isEmpty()) {
+        // Tenter le montage automatique (l'emplacement et son parent).
+        tryMountRemote(url.toString());
+        QUrl parentUrl = url;
+        if (!parentUrl.path().isEmpty() && parentUrl.path() != QLatin1String("/")) {
+            QString p = parentUrl.path();
+            const int idx = p.lastIndexOf(QLatin1Char('/'));
+            if (idx > 0)
+                p = p.left(idx);
+            else
+                p = QStringLiteral("/");
+            parentUrl.setPath(p);
+            tryMountRemote(parentUrl.toString());
         }
+        resolved = findResolved();
+    }
+    if (!resolved.isEmpty()) {
+        m_resolvedNetworkCache.insert(input, resolved);
+        return resolved;
     }
 
     // Échec : on renvoie le chemin d'origine (Wine ne pourra pas l'utiliser,

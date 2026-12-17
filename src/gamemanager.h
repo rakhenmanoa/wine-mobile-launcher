@@ -68,7 +68,10 @@ public:
                              bool wayland = false, bool touchMouse = false, bool fsr = false, int maxHeight = 0,
                              bool vibration = false, int motionMode = 0, double motionSensitivity = 1.0,
                              bool fexStats = false, int fpsLimit = 0,
-                             bool networkFiles = false);
+                             bool networkFiles = false,
+                             const QString &networkServer = {},
+                             const QString &networkShare = {},
+                             const QString &networkType = {});
     Q_INVOKABLE void updateGame(int row, const QString &name, const QString &exePath,
                                 const QString &args, const QString &prefixPath,
                                 const QString &wineBinary, const QString &protonDir,
@@ -77,7 +80,10 @@ public:
                              bool wayland = false, bool touchMouse = false, bool fsr = false, int maxHeight = 0,
                              bool vibration = false, int motionMode = 0, double motionSensitivity = 1.0,
                              bool fexStats = false, int fpsLimit = 0,
-                             bool networkFiles = false);
+                             bool networkFiles = false,
+                             const QString &networkServer = {},
+                             const QString &networkShare = {},
+                             const QString &networkType = {});
     Q_INVOKABLE void removeGame(int row);
     // Re-extrait l'icône de l'exécutable d'un jeu (remplace l'icône actuelle).
     Q_INVOKABLE void refreshIcon(int row);
@@ -100,13 +106,21 @@ public:
     // Découvre les PC partageant des dossiers SMB/NFS sur le réseau local via Avahi.
     // Renvoie la liste des noms d'hôtes (ex. « machine.local »).
     Q_INVOKABLE QStringList discoverNetworkServers() const;
+    // Version asynchrone : émet networkServersChanged().
+    Q_INVOKABLE void refreshNetworkServers();
     // Liste les dossiers partagés (SMB via smbclient, NFS via showmount / Avahi)
     // d'un serveur. Chaque entrée : { label, share, type }.
     Q_INVOKABLE QVariantList discoverNetworkShares(const QString &server) const;
+    // Version asynchrone : émet networkSharesChanged().
+    Q_INVOKABLE void refreshNetworkShares(const QString &server);
     // Monte le partage dans /mnt/rp_localN (N = premier numéro libre), de façon
     // asynchrone ; le résultat est signalé par networkShareMounted().
     Q_INVOKABLE void mountNetworkShare(const QString &server, const QString &share,
-                                       const QString &type);
+                                       const QString &type,
+                                       const QString &user = {},
+                                       const QString &password = {});
+    // Démonte un point de montage /mnt/rp_localN (asynchrone).
+    Q_INVOKABLE void unmountNetworkMount(const QString &mountPoint);
     Q_INVOKABLE void openPath(const QString &path) const;
     Q_INVOKABLE void clearLog();
     // Fichier où le journal est aussi enregistré quand le mode verbose est actif.
@@ -126,6 +140,9 @@ signals:
     void gamepadUnavailable(const QString &message);
     void networkShareMounted(const QString &server, const QString &share, bool success,
                              const QString &mountPoint, const QString &message);
+    void networkShareUnmounted(const QString &mountPoint, bool success, const QString &message);
+    void networkServersChanged(const QStringList &servers);
+    void networkSharesChanged(const QString &server, const QVariantList &shares);
 
 private:
     void loadLibrary();
@@ -170,9 +187,17 @@ private:
     // PNG en cache, en gardant la plus grande variante (256×256 quand elle
     // existe) ; renvoie le chemin, ou vide avec la raison dans *error.
     QString extractExeIcon(const WineGame &game, QString *error = nullptr);
+    // Extraction d'icône asynchrone : met à jour le jeu par son id quand elle
+    // est prête (remplace l'icône auto ; avec force=true remplace tout).
+    void queueIconExtraction(const QString &gameId, bool force = false);
     // Vérification rapide (sans montage) de la disponibilité d'un dossier réseau.
     bool networkPathAvailable(const QString &path) const;
     void checkNetworkAvailability();
+    int findGameRow(const QString &gameId) const;
+    // Exécute une commande privilégiée (root, sudo -n ou pkexec) et renvoie
+    // le programme + arguments prêts à lancer ; renvoie false si impossible.
+    bool privilegedCommand(const QString &script, QString &program,
+                           QStringList &arguments) const;
 
     GameModel *m_model = nullptr;
     QHash<QString, QProcess *> m_processes; // id de jeu -> processus wine
@@ -189,4 +214,6 @@ private:
     QSet<QString> m_gamepadGames; // jeux en cours avec la manette à l'écran
     int m_gamepadRotation = 0;
     QTimer m_networkCheckTimer;
+    QSet<QString> m_pendingMounts; // points de montage réservés (montage en cours)
+    mutable QHash<QString, QString> m_resolvedNetworkCache;
 };

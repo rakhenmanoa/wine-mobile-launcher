@@ -8,12 +8,96 @@ import org.rakhenmanoa.wineLauncher
 Kirigami.ScrollablePage {
     id: root
 
+    component InfoButton: QQC2.ToolButton {
+        id: info
+        property string description: ""
+        property real gaugeValue: 1
+
+        flat: true
+        display: QQC2.AbstractButton.IconOnly
+        icon.name: "dialog-information-symbolic"
+        implicitWidth: Kirigami.Units.iconSizes.small + Kirigami.Units.smallSpacing * 2
+        implicitHeight: implicitWidth
+        QQC2.ToolTip.visible: hovered
+        QQC2.ToolTip.text: "Afficher la description"
+        onClicked: infoPopup.opened ? infoPopup.close() : infoPopup.open()
+
+        QQC2.Popup {
+            id: infoPopup
+            parent: info.Window.contentItem
+            width: Math.min(info.Window.width - Kirigami.Units.gridUnit * 2,
+                            Kirigami.Units.gridUnit * 24)
+            x: Math.max(Kirigami.Units.smallSpacing, (info.Window.width - width) / 2)
+            readonly property point btnPos: info.mapToItem(info.Window.contentItem, 0, 0)
+            y: Math.max(Kirigami.Units.smallSpacing,
+                        Math.min(info.Window.height - height - Kirigami.Units.smallSpacing,
+                                 btnPos.y + info.height + Kirigami.Units.smallSpacing))
+            padding: Kirigami.Units.largeSpacing
+            modal: false
+            closePolicy: QQC2.Popup.CloseOnPressOutside | QQC2.Popup.CloseOnEscape
+            contentItem: ColumnLayout {
+                width: infoPopup.availableWidth
+                spacing: Kirigami.Units.smallSpacing
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: info.description
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 2
+                    Layout.minimumHeight: 2
+                    radius: 1
+                    color: Qt.rgba(0.5, 0.5, 0.5, 0.3)
+
+                    Rectangle {
+                        width: parent.width * Math.max(0, Math.min(1, info.gaugeValue))
+                        height: parent.height
+                        radius: 1
+                        color: Kirigami.Theme.highlightColor
+                    }
+                }
+            }
+            onAboutToShow: {
+                info.gaugeValue = 1
+                infoGaugeAnim.restart()
+                infoHideTimer.restart()
+            }
+            onAboutToHide: {
+                infoHideTimer.stop()
+                infoGaugeAnim.stop()
+            }
+        }
+        NumberAnimation {
+            id: infoGaugeAnim
+            target: info
+            property: "gaugeValue"
+            from: 1
+            to: 0
+            duration: 4000
+        }
+        Timer {
+            id: infoHideTimer
+            interval: 4000
+            onTriggered: infoPopup.close()
+        }
+    }
+
     property int gameIndex: -1
     property bool prefixCreating: false
     property var networkServers: []
     property var networkShares: []
     property bool networkShareMounting: false
+    property bool networkUnmounting: false
+    property bool discoveringServers: false
+    property bool discoveringShares: false
     property string selectedServer: ""
+    property string networkServer: ""
+    property string networkShare: ""
+    property string networkType: ""
+    property string pendingShare: ""
+    property string pendingType: ""
 
     title: gameIndex >= 0 ? "Modifier le jeu" : "Nouveau jeu"
 
@@ -44,35 +128,48 @@ Kirigami.ScrollablePage {
             fexStatsCheck.checked = g.fexStats
             fpsLimitBox.currentIndex = Math.max(0, fpsLimitBox.values.indexOf(g.fpsLimit))
             networkFilesCheck.checked = g.networkFiles
+            root.networkServer = g.networkServer || ""
+            root.networkShare = g.networkShare || ""
+            root.networkType = g.networkType || ""
         }
         loaded = true
         root.refreshServers()
     }
 
+    // Serveur associé au jeu : champ enregistré, sinon déduit de l'exécutable
+    // (smb://, nfs://, UNC ou /mnt/rp_localN).
+    function currentServer() {
+        if (root.networkServer !== "")
+            return root.networkServer
+        const t = exeField.text.trim()
+        let m = /^(?:smb|nfs):\/\/([^\/]+)/i.exec(t)
+        if (m)
+            return m[1]
+        m = /^\\\\{2}([^\\]+)\\/.exec(t)
+        if (m)
+            return m[1]
+        return ""
+    }
+
     function refreshServers() {
-        root.networkServers = GameManager.discoverNetworkServers()
-        const m = /^smb:\/\/([^\/]+)/.exec(exeField.text)
-        const current = m ? m[1] : ""
-        if (current !== "" && root.networkServers.indexOf(current) < 0)
-            root.networkServers = [current].concat(root.networkServers)
-        const idx = root.networkServers.indexOf(current)
-        if (idx >= 0) {
-            serverBox.currentIndex = idx
-            root.selectedServer = current
-            root.refreshShares(current)
-        } else {
-            root.networkShares = []
-            root.selectedServer = ""
-        }
+        if (root.discoveringServers)
+            return
+        root.discoveringServers = true
+        GameManager.refreshNetworkServers()
     }
 
     function refreshShares(server) {
-        if (server === "" || server === undefined) {
+        server = (server || "").trim()
+        if (server === "") {
             root.networkShares = []
+            root.selectedServer = ""
             return
         }
         root.selectedServer = server
-        root.networkShares = GameManager.discoverNetworkShares(server)
+        root.discoveringShares = true
+        root.networkShares = []
+        shareBox.currentIndex = -1
+        GameManager.refreshNetworkShares(server)
     }
 
     // Jeu existant : enregistrement automatique (légèrement différé pendant la frappe)
@@ -117,7 +214,9 @@ Kirigami.ScrollablePage {
                                    motionSensitivitySlider.value,
                                    fexStatsCheck.checked,
                                    fpsLimitBox.values[fpsLimitBox.currentIndex],
-                                   networkFilesCheck.checked)
+                                   networkFilesCheck.checked,
+                                   root.selectedServer || root.networkServer,
+                                   root.networkShare, root.networkType)
         } else {
             GameManager.addGame(nameField.text, exeField.text, argsField.text,
                                 prefixField.text, wineField.text, protonField.text,
@@ -129,7 +228,9 @@ Kirigami.ScrollablePage {
                                    motionSensitivitySlider.value,
                                    fexStatsCheck.checked,
                                    fpsLimitBox.values[fpsLimitBox.currentIndex],
-                                   networkFilesCheck.checked)
+                                   networkFilesCheck.checked,
+                                   root.selectedServer || root.networkServer,
+                                   root.networkShare, root.networkType)
         }
         if (closePage)
             applicationWindow().pageStack.layers.clear()
@@ -151,7 +252,53 @@ Kirigami.ScrollablePage {
             if (success && mountPoint !== "") {
                 exeField.text = mountPoint + "/"
                 networkFilesCheck.checked = true
+                root.networkServer = root.selectedServer
+                root.networkShare = root.pendingShare
+                root.networkType = root.pendingType
                 root.scheduleSave()
+            }
+        }
+        function onNetworkShareUnmounted(mountPoint, success, message) {
+            root.networkUnmounting = false
+            shareMsg.type = success ? Kirigami.MessageType.Positive : Kirigami.MessageType.Error
+            shareMsg.text = message
+            shareMsg.visible = true
+        }
+        function onNetworkServersChanged(servers) {
+            root.discoveringServers = false
+            let list = servers || []
+            const current = root.currentServer()
+            if (current !== "" && list.indexOf(current) < 0)
+                list = [current].concat(list)
+            root.networkServers = list
+            const idx = list.indexOf(current)
+            if (idx >= 0) {
+                serverBox.currentIndex = idx
+                serverBox.editText = current
+                root.selectedServer = current
+                root.refreshShares(current)
+            } else {
+                root.networkShares = []
+                root.selectedServer = ""
+            }
+        }
+        function onNetworkSharesChanged(server, shares) {
+            if (root.discoveringServers)
+                return
+            if (server !== root.selectedServer)
+                return
+            root.discoveringShares = false
+            root.networkShares = shares || []
+            // Restaurer le partage enregistré s'il est présent.
+            if (root.networkShare !== "") {
+                for (let i = 0; i < root.networkShares.length; ++i) {
+                    const s = root.networkShares[i]
+                    if (s.share === root.networkShare
+                        && (root.networkType === "" || s.type === root.networkType)) {
+                        shareBox.currentIndex = i
+                        break
+                    }
+                }
             }
         }
     }
@@ -220,19 +367,32 @@ Kirigami.ScrollablePage {
                     id: serverBox
                     Layout.fillWidth: true
                     enabled: networkFilesCheck.checked
+                    editable: true
                     model: root.networkServers
                     onActivated: {
                         if (currentIndex >= 0 && currentIndex < root.networkServers.length) {
                             const server = root.networkServers[currentIndex]
+                            root.networkServer = server
                             exeField.text = "smb://" + server + "/"
                             root.refreshShares(server)
                             root.scheduleSave()
                         }
                     }
+                    onAccepted: {
+                        const server = editText.trim()
+                        if (server !== "") {
+                            root.networkServer = server
+                            root.refreshShares(server)
+                        }
+                    }
+                }
+                QQC2.BusyIndicator {
+                    visible: root.discoveringServers
+                    running: root.discoveringServers
                 }
                 QQC2.ToolButton {
                     icon.name: "view-refresh-symbolic"
-                    enabled: networkFilesCheck.checked
+                    enabled: networkFilesCheck.checked && !root.discoveringServers
                     onClicked: root.refreshServers()
                 }
             }
@@ -248,32 +408,81 @@ Kirigami.ScrollablePage {
                     model: root.networkShares
                     textRole: "label"
                     enabled: root.networkShares.length > 0
-                    displayText: root.networkShares.length > 0 ? currentText
+                    displayText: root.discoveringShares ? "Recherche…"
+                                 : (root.networkShares.length > 0 ? currentText
                                  : (root.selectedServer !== ""
-                                    ? "Aucun partage trouvé" : "Choisir un serveur")
+                                    ? "Aucun partage trouvé" : "Choisir un serveur"))
+                    onActivated: {
+                        if (currentIndex >= 0 && currentIndex < root.networkShares.length) {
+                            const s = root.networkShares[currentIndex]
+                            root.networkShare = s.share
+                            root.networkType = s.type
+                            exeField.text = (s.type === "smb" ? "smb://" : "nfs://")
+                                            + root.selectedServer
+                                            + (s.share.startsWith("/") ? s.share + "/" : "/" + s.share + "/")
+                            root.scheduleSave()
+                        }
+                    }
                 }
                 QQC2.ToolButton {
                     icon.name: "view-refresh-symbolic"
-                    enabled: root.selectedServer !== ""
+                    enabled: root.selectedServer !== "" && !root.discoveringShares
                     onClicked: root.refreshShares(root.selectedServer)
                 }
                 QQC2.Button {
                     text: root.networkShareMounting ? "Montage…" : "Monter"
                     icon.name: "drive-removable-media-symbolic"
                     enabled: shareBox.currentIndex >= 0 && !root.networkShareMounting
+                             && !root.discoveringShares
                     onClicked: {
                         const idx = shareBox.currentIndex
                         if (idx < 0 || idx >= root.networkShares.length)
                             return
                         const s = root.networkShares[idx]
+                        root.pendingShare = s.share
+                        root.pendingType = s.type
                         root.networkShareMounting = true
                         shareMsg.visible = false
-                        GameManager.mountNetworkShare(root.selectedServer, s.share, s.type)
+                        GameManager.mountNetworkShare(root.selectedServer, s.share, s.type,
+                                                      smbUserField.text, smbPassField.text)
+                    }
+                }
+                QQC2.Button {
+                    text: root.networkUnmounting ? "Démontage…" : "Démonter"
+                    icon.name: "drive-removable-media-symbolic"
+                    enabled: networkFilesCheck.checked && !root.networkUnmounting
+                             && /^\/mnt\/rp_local\d+(\/|$)/.test(exeField.text.trim())
+                    onClicked: {
+                        const m = /^\/mnt\/rp_local\d+/.exec(exeField.text.trim())
+                        if (!m)
+                            return
+                        root.networkUnmounting = true
+                        shareMsg.visible = false
+                        GameManager.unmountNetworkMount(m[0])
                     }
                 }
                 QQC2.BusyIndicator {
-                    visible: root.networkShareMounting
-                    running: root.networkShareMounting
+                    visible: root.networkShareMounting || root.discoveringShares
+                    running: root.networkShareMounting || root.discoveringShares
+                }
+            }
+
+            RowLayout {
+                visible: networkFilesCheck.checked && root.networkType === "smb"
+                Kirigami.FormData.label: "Identifiants SMB (optionnel) :"
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+
+                QQC2.TextField {
+                    id: smbUserField
+                    Layout.fillWidth: true
+                    placeholderText: "Utilisateur"
+                }
+                QQC2.TextField {
+                    id: smbPassField
+                    Layout.fillWidth: true
+                    placeholderText: "Mot de passe"
+                    echoMode: TextInput.Password
                 }
             }
 
@@ -416,55 +625,58 @@ Kirigami.ScrollablePage {
                 onActivated: root.scheduleSave()
             }
 
-            QQC2.CheckBox {
-                id: fullscreenCheck
-                onToggled: root.scheduleSave()
-
+            RowLayout {
                 Layout.fillWidth: true
-                text: "Démarrer en plein écran (paysage)"
+                QQC2.CheckBox {
+                    id: fullscreenCheck
+                    onToggled: root.scheduleSave()
+
+                    Layout.fillWidth: true
+                    text: "Démarrer en plein écran (paysage)"
+                }
+                InfoButton {
+                    description: "Plein écran paysage : par défaut le jeu tourne dans un sway imbriqué (pacman -S sway) dont la sortie est pivotée de 90° — seul le jeu est pivoté, pas l'écran du système. Avec le pilote Wayland ci-dessous, la rotation est faite par Wine lui-même, sans sway. Sans sway ni Wayland : bureau virtuel Wine, sans rotation d'image. Le jeu démarre en fenêtré, puis le launcher le passe en plein écran via KWin (qdbus6, paquet qt6-tools)."
+                }
             }
 
-            QQC2.Label {
+            RowLayout {
                 Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Plein écran paysage : par défaut le jeu tourne dans un sway imbriqué (pacman -S sway) dont la sortie est pivotée de 90° — seul le jeu est pivoté, pas l'écran du système. Avec le pilote Wayland ci-dessous, la rotation est faite par Wine lui-même, sans sway. Sans sway ni Wayland : bureau virtuel Wine, sans rotation d'image. Le jeu démarre en fenêtré, puis le launcher le passe en plein écran via KWin (qdbus6, paquet qt6-tools)."
+                QQC2.CheckBox {
+                    id: waylandCheck
+                    onToggled: root.scheduleSave()
+
+                    Layout.fillWidth: true
+                    text: "Pilote Wayland de Wine (sans Xwayland)"
+                }
+                InfoButton {
+                    description: "Active PROTON_ENABLE_WAYLAND. Avec le plein écran, l'image est pivotée par Wine (WINE_WAYLAND_ROTATE) : nécessite le winewayland.so modifié dans GE-Proton ; sinon pas de rotation."
+                }
             }
 
-            QQC2.CheckBox {
-                id: waylandCheck
-                onToggled: root.scheduleSave()
-
+            RowLayout {
                 Layout.fillWidth: true
-                text: "Pilote Wayland de Wine (sans Xwayland)"
+                QQC2.CheckBox {
+                    id: touchMouseCheck
+                    onToggled: root.scheduleSave()
+
+                    enabled: waylandCheck.checked
+                    Layout.fillWidth: true
+                    text: "Tactile émulé en souris"
+                }
+                InfoButton {
+                    description: "Le premier doigt déplace le curseur et clique (WINE_WAYLAND_TOUCH_MOUSE). Utile pour les jeux qui n'écoutent que la souris. Nécessite le pilote Wayland."
+                }
             }
 
-            QQC2.Label {
+            RowLayout {
                 Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Active PROTON_ENABLE_WAYLAND. Avec le plein écran, l'image est pivotée par Wine (WINE_WAYLAND_ROTATE) : nécessite le winewayland.so modifié dans GE-Proton ; sinon pas de rotation."
-            }
-
-            QQC2.CheckBox {
-                id: touchMouseCheck
-                onToggled: root.scheduleSave()
-
-                enabled: waylandCheck.checked
-                Layout.fillWidth: true
-                text: "Tactile émulé en souris"
-            }
-
-            QQC2.Label {
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Le premier doigt déplace le curseur et clique (WINE_WAYLAND_TOUCH_MOUSE). Utile pour les jeux qui n'écoutent que la souris. Nécessite le pilote Wayland."
-            }
-
-            QQC2.Label {
-                text: "Résolution maximale vue par le jeu"
-                Layout.fillWidth: true
+                QQC2.Label {
+                    text: "Résolution maximale vue par le jeu"
+                    Layout.fillWidth: true
+                }
+                InfoButton {
+                    description: "Plafonne la résolution d'écran annoncée à Wine (côté court, mêmes proportions : WINE_WAYLAND_MAX_HEIGHT). Les jeux qui prennent la résolution de l'écran rendent plus petit ; l'image est ensuite agrandie. Nécessite le winewayland.so modifié."
+                }
             }
 
             QQC2.ComboBox {
@@ -476,51 +688,46 @@ Kirigami.ScrollablePage {
                 onActivated: root.scheduleSave()
             }
 
-            QQC2.Label {
+            RowLayout {
                 Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Plafonne la résolution d'écran annoncée à Wine (côté court, mêmes proportions : WINE_WAYLAND_MAX_HEIGHT). Les jeux qui prennent la résolution de l'écran rendent plus petit ; l'image est ensuite agrandie. Nécessite le winewayland.so modifié."
+                QQC2.CheckBox {
+                    id: fsrCheck
+                    onToggled: root.scheduleSave()
+
+                    enabled: waylandCheck.checked
+                    Layout.fillWidth: true
+                    text: "Agrandissement FSR"
+                }
+                InfoButton {
+                    description: "Si tu baisses la résolution du jeu, l'image est agrandie en FSR 1 (plus net qu'un simple étirement) : WINE_FULLSCREEN_FORCE_FSHACK + WINE_FULLSCREEN_FSR. Nécessite le win32u.so modifié et le pilote Wayland ; sans effet à la résolution native."
+                }
             }
 
-            QQC2.CheckBox {
-                id: fsrCheck
-                onToggled: root.scheduleSave()
-
-                enabled: waylandCheck.checked
+            RowLayout {
                 Layout.fillWidth: true
-                text: "Agrandissement FSR"
+                QQC2.CheckBox {
+                    id: zinkCheck
+                    Layout.fillWidth: true
+                    text: "OpenGL via Zink (Vulkan)"
+                    onToggled: root.scheduleSave()
+                }
+                InfoButton {
+                    description: "Pour les jeux OpenGL : Mesa traduit OpenGL en Vulkan (MESA_LOADER_DRIVER_OVERRIDE=zink). Les jeux D3D passent déjà par DXVK/vkd3d (Vulkan) ; utile avec le pilote Wayland, qui ne gère pas OpenGL en direct."
+                }
             }
 
-            QQC2.Label {
+            RowLayout {
                 Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Si tu baisses la résolution du jeu, l'image est agrandie en FSR 1 (plus net qu'un simple étirement) : WINE_FULLSCREEN_FORCE_FSHACK + WINE_FULLSCREEN_FSR. Nécessite le win32u.so modifié et le pilote Wayland ; sans effet à la résolution native."
-            }
-
-            QQC2.CheckBox {
-                id: zinkCheck
-
-                Layout.fillWidth: true
-                text: "OpenGL via Zink (Vulkan)"
-                onToggled: root.scheduleSave()
-            }
-
-            QQC2.Label {
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Pour les jeux OpenGL : Mesa traduit OpenGL en Vulkan (MESA_LOADER_DRIVER_OVERRIDE=zink). Les jeux D3D passent déjà par DXVK/vkd3d (Vulkan) ; utile avec le pilote Wayland, qui ne gère pas OpenGL en direct."
-            }
-
-            QQC2.CheckBox {
-                id: gamepadCheck
-
-                enabled: fullscreenCheck.checked
-                Layout.fillWidth: true
-                text: "Manette à l'écran"
-                onToggled: root.scheduleSave()
+                QQC2.CheckBox {
+                    id: gamepadCheck
+                    enabled: fullscreenCheck.checked
+                    Layout.fillWidth: true
+                    text: "Manette à l'écran"
+                    onToggled: root.scheduleSave()
+                }
+                InfoButton {
+                    description: "Disponible avec le plein écran. Superpose une manette tactile (sticks, croix, ABXY, L/R/ZL/ZR, −/+) au jeu, vue par Wine comme une manette Xbox 360 (uinput) ; le bouton ⌂ ramène à l'accueil de Plasma. Nécessite l'accès à /dev/uinput (règle udev du paquet, puis redémarrage) ; layer-shell-qt est recommandé."
+                }
             }
 
             QQC2.Button {
@@ -539,31 +746,29 @@ Kirigami.ScrollablePage {
                 onToggled: GameManager.gamepadEditOnLaunch = checked
             }
 
-            QQC2.Label {
+            RowLayout {
                 Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Disponible avec le plein écran. Superpose une manette tactile (sticks, croix, ABXY, L/R/ZL/ZR, −/+) au jeu, vue par Wine comme une manette Xbox 360 (uinput) ; le bouton ⌂ ramène à l'accueil de Plasma. Nécessite l'accès à /dev/uinput (règle udev du paquet, puis redémarrage) ; layer-shell-qt est recommandé."
+                QQC2.CheckBox {
+                    id: vibrationCheck
+                    enabled: fullscreenCheck.checked && gamepadCheck.checked
+                    Layout.fillWidth: true
+                    text: "Vibrations du jeu sur le téléphone"
+                    onToggled: root.scheduleSave()
+                }
+                InfoButton {
+                    description: "Quand le jeu fait vibrer la manette (XInput), le moteur de vibration du téléphone vibre. Le vibreur est cherché parmi les périphériques à retour de force (/dev/input/event*, hors manettes) puis les LED « vibrator » ; PHONE_HAPTICS_DEVICE=/dev/input/eventN force un périphérique. Ce qui est trouvé s'affiche dans le journal au lancement."
+                }
             }
 
-            QQC2.CheckBox {
-                id: vibrationCheck
-                enabled: fullscreenCheck.checked && gamepadCheck.checked
+            RowLayout {
                 Layout.fillWidth: true
-                text: "Vibrations du jeu sur le téléphone"
-                onToggled: root.scheduleSave()
-            }
-
-            QQC2.Label {
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Quand le jeu fait vibrer la manette (XInput), le moteur de vibration du téléphone vibre. Le vibreur est cherché parmi les périphériques à retour de force (/dev/input/event*, hors manettes) puis les LED « vibrator » ; PHONE_HAPTICS_DEVICE=/dev/input/eventN force un périphérique. Ce qui est trouvé s'affiche dans le journal au lancement."
-            }
-
-            QQC2.Label {
-                text: "Mouvement du téléphone"
-                Layout.fillWidth: true
+                QQC2.Label {
+                    text: "Mouvement du téléphone"
+                    Layout.fillWidth: true
+                }
+                InfoButton {
+                    description: "Lit l'accéléromètre et le gyroscope du téléphone (IIO, /sys/bus/iio/devices) et les envoie comme un stick de la manette virtuelle, qui passe après le stick tactile quand on le touche. Le sens suit la rotation du jeu. Gyroscope : la vitesse de rotation du téléphone pilote le stick droit. Inclinaison : pencher le téléphone à gauche / droite (volant) pilote l'axe X du stick gauche."
+                }
             }
 
             QQC2.ComboBox {
@@ -589,13 +794,6 @@ Kirigami.ScrollablePage {
                     onMoved: root.scheduleSave()
                 }
                 QQC2.Label { text: motionSensitivitySlider.value.toFixed(2) }
-            }
-
-            QQC2.Label {
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                opacity: 0.8
-                text: "Lit l'accéléromètre et le gyroscope du téléphone (IIO, /sys/bus/iio/devices) et les envoie comme un stick de la manette virtuelle, qui passe après le stick tactile quand on le touche. Le sens suit la rotation du jeu. Gyroscope : la vitesse de rotation du téléphone pilote le stick droit. Inclinaison : pencher le téléphone à gauche / droite (volant) pilote l'axe X du stick gauche."
             }
         }
 

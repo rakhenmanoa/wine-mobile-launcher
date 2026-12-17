@@ -292,6 +292,17 @@ Kirigami.Page {
                             icon.name: "media-playback-stop"
                             onClicked: GameManager.stopGame(model.index)
                         }
+                        Kirigami.Icon {
+                            visible: model.networkFiles
+                            width: Kirigami.Units.iconSizes.small
+                            height: Kirigami.Units.iconSizes.small
+                            source: "network-wired-symbolic"
+                            opacity: model.networkAvailable ? 1.0 : 0.3
+                            QQC2.ToolTip.visible: networkHover.hovered
+                            QQC2.ToolTip.text: model.networkAvailable ? "Jeu sur dossier réseau"
+                                                                       : "Dossier réseau indisponible"
+                            HoverHandler { id: networkHover }
+                        }
                         QQC2.ToolButton {
                             icon.name: "document-edit-symbolic"
                             onClicked: applicationWindow().pageStack.layers.push(editPageComponent, { gameIndex: model.index })
